@@ -34,6 +34,7 @@ class AudioMetrics:
     filt_peak: float
     crest_factor: float
     in_band_ratio: float
+    speech_ratio: float
     is_transient: bool
     timestamp: float = field(default_factory=time.time)
 
@@ -44,8 +45,8 @@ class EngineStatus:
     input_device_name: str = "Default"
     input_device_index: Optional[int] = None
     baseline_noise_rms: float = 0.008
-    peak_threshold: float = 0.08
-    crest_threshold: float = 2.5
+    peak_threshold: float = 0.18
+    crest_threshold: float = 3.0
     last_clap_time: float = 0.0
     clap_count_session: int = 0
     launch_count_session: int = 0

@@ -24,7 +24,7 @@ def test_registry_resolution():
     assert os.path.exists(apps[0].target) or apps[0].target.endswith("notepad.exe")
 
 
-def test_executor_command_dry_run():
+def test_executor_command_and_deduplication():
     event_bus = EventBus()
     apps = [
         AppTargetConfig(
@@ -35,16 +35,30 @@ def test_executor_command_dry_run():
             delay_ms=0,
         ),
         AppTargetConfig(
-            name="DisabledApp",
-            target="cmd.exe",
-            app_type=AppType.EXECUTABLE,
-            enabled=False,
+            name="KeepTest",
+            target="https://keep.google.com",
+            app_type=AppType.URL,
+            enabled=True,
+            delay_ms=0,
         ),
     ]
     executor = LaunchExecutor(apps, event_bus)
-    results = executor.launch_all()
     
-    assert len(results) == 1
-    assert results[0][0] == "EchoTest"
-    assert results[0][1] is True
+    # First launch
+    first_results = executor.launch_all()
+    assert first_results[0][1] is True
+    assert first_results[0][2] == "Executed"
+    assert first_results[1][1] is True
+    
+    # Second launch without force -> must be protected against duplicates!
+    second_results = executor.launch_all(force=False)
+    assert second_results[0][1] is True
+    assert "Already launched" in second_results[0][2]
+    assert second_results[1][1] is True
+    assert "Already launched" in second_results[1][2]
+    
+    # Reset and launch with force
+    forced_results = executor.launch_all(force=True)
+    assert forced_results[0][2] == "Executed"
+    
     event_bus.stop()

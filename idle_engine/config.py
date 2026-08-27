@@ -26,14 +26,14 @@ class AudioConfig:
     device_index: Optional[int] = None
     sample_rate: int = 44100
     chunk_size: int = 1024
-    low_cutoff_hz: float = 1000.0
-    high_cutoff_hz: float = 4500.0
-    peak_threshold: float = 0.08
-    crest_threshold: float = 2.5
-    energy_rise_threshold: float = 1.8
+    low_cutoff_hz: float = 1200.0
+    high_cutoff_hz: float = 4800.0
+    peak_threshold: float = 0.18
+    crest_threshold: float = 3.0
+    energy_rise_threshold: float = 2.0
     pattern: ClapPattern = ClapPattern.DOUBLE_CLAP
-    min_clap_interval_ms: int = 120
-    max_clap_interval_ms: int = 850
+    min_clap_interval_ms: int = 150
+    max_clap_interval_ms: int = 750
     cooldown_ms: int = 2500
     auto_calibrate: bool = False
     calibration_duration_sec: float = 1.5
@@ -88,12 +88,16 @@ class IdleConfig:
         edge_path = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft", "Edge", "Application", "msedge.exe")
 
         browser_app_runner = None
+        browser_proc = None
         if os.path.exists(chrome_path):
             browser_app_runner = chrome_path
+            browser_proc = "chrome.exe"
         elif os.path.exists(edge_path):
             browser_app_runner = edge_path
+            browser_proc = "msedge.exe"
         elif os.path.exists(firefox_path):
             browser_app_runner = firefox_path
+            browser_proc = "firefox.exe"
 
         apps = [
             AppTargetConfig(
@@ -136,7 +140,7 @@ class IdleConfig:
                     args=["--app=https://music.youtube.com"],
                     enabled=True,
                     delay_ms=300,
-                    process_match="music.youtube.com",
+                    process_match=browser_proc,
                 )
             )
             apps.append(
@@ -147,7 +151,7 @@ class IdleConfig:
                     args=["--app=https://keep.google.com"],
                     enabled=True,
                     delay_ms=300,
-                    process_match="keep.google.com",
+                    process_match=browser_proc,
                 )
             )
         else:

@@ -67,6 +67,7 @@ class TerminalHUD:
         self.current_rms = event.metrics.rms
         self.current_crest = event.metrics.crest_factor
         self.current_in_band = event.metrics.in_band_ratio
+        self.current_speech_ratio = event.metrics.speech_ratio
         if event.metrics.is_transient:
             self.last_impulse_flash = time.time()
 
@@ -159,16 +160,19 @@ class TerminalHUD:
         thresh = self.detector.status.peak_threshold
         vu_bar = self._generate_vu_meter(self.current_peak, thresh, width=22)
         flash_active = (time.time() - self.last_impulse_flash) < 0.25
-        flash_indicator = " [bold red blink]⚡ IMPULSE![/]" if flash_active else ""
+        flash_indicator = " [bold red blink]⚡ CLAP IMPULSE![/]" if flash_active else ""
+
+        is_voice = self.current_peak > 0.05 and getattr(self, "current_speech_ratio", 0.0) > 1.0
+        filter_status = "[bold yellow]🗣️ Voice Filtered[/]" if is_voice else "[green]Ready[/]"
 
         vu_text = Text.from_markup(
             f"  [bold cyan]Input Level :[/] [{vu_bar}]{flash_indicator}\n"
             f"  [dim]Peak Level  :[/] {self.current_peak:5.2f}  (Threshold: [bold red]{thresh:4.2f}[/])\n"
             f"  [dim]RMS Energy  :[/] {self.current_rms:5.3f}  (Noise: {self.detector.status.baseline_noise_rms:5.3f})\n"
             f"  [dim]Crest Ratio :[/] {self.current_crest:5.1f}  (Threshold: {self.detector.status.crest_threshold:4.1f})\n"
-            f"  [dim]In-Band (1-4.5k):[/] {int(self.current_in_band * 100):3d}%"
+            f"  [dim]Anti-Speech :[/] {filter_status} [dim](Ratio: {getattr(self, 'current_speech_ratio', 0.0):4.1f})[/]"
         )
-        layout["vu_panel"].update(Panel(vu_text, title="[bold green]Acoustic Signal[/]", border_style="green", padding=(0, 1)))
+        layout["vu_panel"].update(Panel(vu_text, title="[bold green]Acoustic Signal & Anti-Voice[/]", border_style="green", padding=(0, 1)))
 
         # Live Status Panel
         state = self.detector.status.state
@@ -227,8 +231,9 @@ class TerminalHUD:
         controls_markup = (
             "[bold cyan][T][/] Test Launch  |  "
             "[bold cyan][C][/] Calibrate  |  "
-            "[bold cyan][P][/] Toggle Pattern  |  "
-            "[bold cyan][+][/]/[bold cyan][-][/] Sensitivity  |  "
+            "[bold cyan][P][/] Pattern  |  "
+            "[bold cyan][R][/] Reset Apps  |  "
+            "[bold cyan][+][/]/[bold cyan][-][/] Sens  |  "
             "[bold cyan][↑][/]/[bold cyan][↓][/] Scroll  |  "
             "[bold cyan][Q][/] Quit"
         )
@@ -263,6 +268,9 @@ class TerminalHUD:
                 self.event_bus.publish(
                     LaunchTriggeredEvent(trigger_source="KEYBOARD_TEST", timestamp=time.time())
                 )
+            elif ch in (b"r", b"R"):
+                self.executor.reset_session()
+                self._add_log("[bold green]App session guard reset. All apps re-armed for next trigger.[/]")
             elif ch in (b"c", b"C"):
                 self._add_log("[bold blue]Starting room noise calibration (remain quiet for 1.5s)...[/]")
                 self.detector._calibrate_sync()
@@ -277,13 +285,13 @@ class TerminalHUD:
                 self._add_log(f"Trigger pattern switched to [bold cyan]{self.config.audio.pattern.value}[/]")
                 self.config.save_to_file()
             elif ch in (b"+", b"="):
-                new_thresh = max(0.02, round(self.detector.status.peak_threshold - 0.01, 3))
+                new_thresh = max(0.04, round(self.detector.status.peak_threshold - 0.02, 3))
                 self.detector.status.peak_threshold = new_thresh
                 self.config.audio.peak_threshold = new_thresh
                 self._add_log(f"Sensitivity increased: Peak threshold = [bold red]{new_thresh:.2f}[/]")
                 self.config.save_to_file()
             elif ch in (b"-", b"_"):
-                new_thresh = round(self.detector.status.peak_threshold + 0.01, 3)
+                new_thresh = round(self.detector.status.peak_threshold + 0.02, 3)
                 self.detector.status.peak_threshold = new_thresh
                 self.config.audio.peak_threshold = new_thresh
                 self._add_log(f"Sensitivity decreased: Peak threshold = [bold red]{new_thresh:.2f}[/]")

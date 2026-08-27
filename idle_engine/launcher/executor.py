@@ -4,7 +4,7 @@ import os
 import subprocess
 import time
 import webbrowser
-from typing import List, Optional
+from typing import List, Optional, Set
 import psutil
 
 from idle_engine.config import AppTargetConfig
@@ -16,8 +16,17 @@ class LaunchExecutor:
     def __init__(self, apps: List[AppTargetConfig], event_bus: EventBus) -> None:
         self.apps = apps
         self.event_bus = event_bus
+        self._launched_apps: Set[str] = set()
+
+    def reset_session(self) -> None:
+        self._launched_apps.clear()
+
+    def is_launched_in_session(self, app_name: str) -> bool:
+        return app_name in self._launched_apps
 
     def is_process_running(self, process_match: str) -> bool:
+        if not process_match:
+            return False
         match_lower = process_match.lower()
         for proc in psutil.process_iter(["name", "cmdline"]):
             try:
@@ -35,9 +44,17 @@ class LaunchExecutor:
         if not app.enabled:
             return False, "Disabled"
 
+        if not force and app.name in self._launched_apps:
+            return True, "Already launched (session protected)"
+
+        if not force and app.process_match and self.is_process_running(app.process_match):
+            self._launched_apps.add(app.name)
+            return True, "Already running"
+
         if app.app_type == AppType.URL:
             try:
                 webbrowser.open(app.target, new=2)
+                self._launched_apps.add(app.name)
                 return True, "Opened URL"
             except Exception as e:
                 return False, f"URL Error: {e}"
@@ -45,12 +62,6 @@ class LaunchExecutor:
         if app.app_type == AppType.EXECUTABLE:
             if not os.path.exists(app.target):
                 return False, f"Target not found: {app.target}"
-
-            if not force and app.process_match and self.is_process_running(app.process_match):
-                if "antigravity" in app.name.lower() or "zed" in app.name.lower():
-                    pass
-                else:
-                    return True, "Already running"
 
             try:
                 cmd = [app.target] + app.args
@@ -64,6 +75,7 @@ class LaunchExecutor:
                     creationflags=creation_flags,
                     close_fds=True,
                 )
+                self._launched_apps.add(app.name)
                 return True, "Launched"
             except Exception as e:
                 return False, f"Launch Error: {e}"
@@ -79,6 +91,7 @@ class LaunchExecutor:
                     cwd=app.working_directory,
                     creationflags=creation_flags,
                 )
+                self._launched_apps.add(app.name)
                 return True, "Executed"
             except Exception as e:
                 return False, f"Command Error: {e}"
@@ -86,6 +99,9 @@ class LaunchExecutor:
         return False, "Unknown app type"
 
     def launch_all(self, force: bool = False) -> List[tuple[str, bool, str]]:
+        if force:
+            self.reset_session()
+
         results: List[tuple[str, bool, str]] = []
         enabled_apps = [a for a in self.apps if a.enabled]
         total = len(enabled_apps)
@@ -102,7 +118,7 @@ class LaunchExecutor:
                     error=None if success else msg,
                 )
             )
-            if app.delay_ms > 0 and idx < total:
+            if app.delay_ms > 0 and idx < total and msg == "Launched":
                 time.sleep(app.delay_ms / 1000.0)
 
         return results

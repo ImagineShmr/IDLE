@@ -8,8 +8,8 @@ class AcousticDSP:
     def __init__(
         self,
         sample_rate: int = 44100,
-        low_cutoff_hz: float = 1000.0,
-        high_cutoff_hz: float = 4500.0,
+        low_cutoff_hz: float = 1200.0,
+        high_cutoff_hz: float = 4800.0,
         baseline_noise_rms: float = 0.005,
     ) -> None:
         self.sample_rate = sample_rate
@@ -42,11 +42,23 @@ class AcousticDSP:
                 filt_peak=0.0,
                 crest_factor=1.0,
                 in_band_ratio=0.0,
+                speech_ratio=99.0,
                 is_transient=False,
             )
 
         raw_peak = float(np.max(np.abs(raw_audio)))
         raw_rms = float(np.sqrt(np.mean(raw_audio**2))) + 1e-7
+
+        # Spectral energy calculation
+        fft_data = np.abs(np.fft.rfft(raw_audio))
+        freqs = np.fft.rfftfreq(len(raw_audio), 1.0 / self.sample_rate)
+
+        low_mask = (freqs >= 80) & (freqs <= 850)
+        clap_mask = (freqs >= 1800) & (freqs <= 4800)
+
+        low_energy = float(np.sum(fft_data[low_mask]**2)) + 1e-7
+        clap_energy = float(np.sum(fft_data[clap_mask]**2)) + 1e-7
+        speech_ratio = low_energy / clap_energy
 
         filtered = self.apply_bandpass(raw_audio)
         filt_peak = float(np.max(np.abs(filtered)))
@@ -59,13 +71,20 @@ class AcousticDSP:
         in_band_ratio = filt_rms / raw_rms
         rise_ratio = filt_rms / (self._prev_filt_rms + 1e-7)
 
-        effective_peak = max(raw_peak, filt_peak * 1.3)
+        effective_peak = max(raw_peak, filt_peak * 1.25)
 
+        # Clap Transient Decision:
+        # 1. Amplitude must exceed threshold (not quiet whispering)
+        # 2. Crest factor must be sharp (not continuous speech)
+        # 3. Energy must be concentrated in high clap band (in_band_ratio >= 0.20)
+        # 4. Anti-Speech filter: speech_ratio must be <= 0.9 (rejects vocal formants)
+        # 5. Energy onset must be an impulse jump
         is_transient = (
             effective_peak >= peak_threshold
             and crest_factor >= crest_threshold
-            and in_band_ratio >= 0.15
-            and (rise_ratio >= rise_threshold or raw_peak >= max(0.10, self.baseline_noise_rms * 3.5))
+            and in_band_ratio >= 0.20
+            and speech_ratio <= 0.90
+            and (rise_ratio >= rise_threshold or effective_peak >= 0.25)
         )
 
         alpha = 0.05
@@ -79,22 +98,23 @@ class AcousticDSP:
             filt_peak=filt_peak,
             crest_factor=crest_factor,
             in_band_ratio=in_band_ratio,
+            speech_ratio=speech_ratio,
             is_transient=is_transient,
         )
 
     def calibrate(self, frames: list[np.ndarray]) -> tuple[float, float, float]:
         if not frames:
-            return 0.08, 2.5, 1.8
+            return 0.18, 3.0, 2.0
 
         all_audio = np.concatenate(frames)
         ambient_rms = float(np.sqrt(np.mean(all_audio**2)))
         ambient_peak = float(np.max(np.abs(all_audio)))
 
-        self.baseline_noise_rms = max(0.002, ambient_rms)
+        self.baseline_noise_rms = max(0.003, ambient_rms)
         self._prev_filt_rms = self.baseline_noise_rms * 0.5
 
-        suggested_peak = max(0.06, ambient_peak * 2.2)
-        suggested_crest = 2.4
-        suggested_rise = 1.8
+        suggested_peak = max(0.16, ambient_peak * 3.0)
+        suggested_crest = 2.8
+        suggested_rise = 2.0
 
         return suggested_peak, suggested_crest, suggested_rise

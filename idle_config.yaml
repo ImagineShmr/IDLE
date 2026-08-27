@@ -2,24 +2,24 @@ audio:
   device_index: null
   sample_rate: 44100
   chunk_size: 1024
-  low_cutoff_hz: 1000.0
-  high_cutoff_hz: 4500.0
-  peak_threshold: 0.04
-  crest_threshold: 2.5
-  energy_rise_threshold: 1.8
+  low_cutoff_hz: 1200.0
+  high_cutoff_hz: 4800.0
+  peak_threshold: 0.18
+  crest_threshold: 3.0
+  energy_rise_threshold: 2.0
   pattern: DOUBLE_CLAP
-  min_clap_interval_ms: 120
-  max_clap_interval_ms: 850
+  min_clap_interval_ms: 150
+  max_clap_interval_ms: 750
   cooldown_ms: 2500
   auto_calibrate: false
   calibration_duration_sec: 1.5
 voice:
-  enabled: true
-  phrase: Wake up, daddy is home. Initializing work protocols.
+  enabled: false
+  phrase: ""
   voice_index: 0
   speech_rate: 175
   volume: 1.0
-  play_arc_reactor_sfx: true
+  play_arc_reactor_sfx: false
 apps:
 - name: Antigravity
   target: C:\Users\shahm\AppData\Local\Programs\Antigravity\Antigravity.exe
@@ -46,7 +46,6 @@ apps:
   enabled: true
   delay_ms: 300
   process_match: firefox.exe
-  working_directory: null
 - name: YT Music
   target: C:\Program Files\Google\Chrome\Application\chrome.exe
   app_type: EXECUTABLE
@@ -54,8 +53,7 @@ apps:
   - --app=https://music.youtube.com
   enabled: true
   delay_ms: 300
-  process_match: music.youtube.com
-  working_directory: null
+  process_match: chrome.exe
 - name: Google Keep
   target: C:\Program Files\Google\Chrome\Application\chrome.exe
   app_type: EXECUTABLE
@@ -63,5 +61,4 @@ apps:
   - --app=https://keep.google.com
   enabled: true
   delay_ms: 300
-  process_match: keep.google.com
-  working_directory: null
+  process_match: chrome.exe
