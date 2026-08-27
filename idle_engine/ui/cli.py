@@ -79,8 +79,7 @@ class TerminalHUD:
         )
 
     def _on_launch_triggered(self, event: LaunchTriggeredEvent) -> None:
-        self._add_log(f"[bold cyan]🚀 PROTOCOL FIRED[/] via {event.trigger_source}! \"Wake up, daddy is home.\"")
-        self.voice.play_activation_sequence()
+        self._add_log(f"[bold cyan]🚀 PROTOCOL FIRED[/] via {event.trigger_source}! Launching workspace apps...")
         self.executor.launch_all()
         self.detector.trigger_cooldown()
 
@@ -153,7 +152,7 @@ class TerminalHUD:
         header_text = Text()
         header_text.append("⚡ I.D.L.E. - INTELLIGENT DIGITAL LAUNCH ENGINE", style="bold cyan")
         header_text.append(" | ", style="dim")
-        header_text.append('"Wake up, daddy is home"', style="italic gold1")
+        header_text.append("Acoustic Workspace Orchestrator", style="italic gold1")
         layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
 
         # Audio Signal Panel

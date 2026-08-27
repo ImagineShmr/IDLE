@@ -41,12 +41,12 @@ class AudioConfig:
 
 @dataclass
 class VoiceConfig:
-    enabled: bool = True
-    phrase: str = "Wake up, daddy is home. Initializing work protocols."
+    enabled: bool = False
+    phrase: str = ""
     voice_index: int = 0
     speech_rate: int = 175
     volume: float = 1.0
-    play_arc_reactor_sfx: bool = True
+    play_arc_reactor_sfx: bool = False
 
 
 @dataclass

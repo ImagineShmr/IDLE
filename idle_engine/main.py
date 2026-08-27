@@ -7,6 +7,7 @@ import sounddevice as sd
 
 from idle_engine.audio.detector import AudioDetector
 from idle_engine.audio.voice import VoiceEngine
+from idle_engine.autostart import disable_autostart, enable_autostart, is_autostart_enabled
 from idle_engine.config import IdleConfig
 from idle_engine.core.events import EventBus, LaunchTriggeredEvent
 from idle_engine.launcher.executor import LaunchExecutor
@@ -46,12 +47,8 @@ def run_test_launch(config: IdleConfig) -> None:
     registry = AppRegistry(config.apps)
     registry.resolve_missing_paths()
     executor = LaunchExecutor(config.apps, event_bus)
-    voice = VoiceEngine(config.voice)
 
-    print(f"Voice Feedback: \"{config.voice.phrase}\"")
-    voice.play_activation_sequence()
-
-    print("\nLaunching configured applications:")
+    print("Launching configured applications:")
     results = executor.launch_all(force=True)
     for name, success, msg in results:
         status_symbol = "OK" if success else "FAIL"
@@ -67,7 +64,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(
         prog="idle-engine",
-        description="Intelligent Digital Launch Engine (I.D.L.E.) - Tony Stark Clap-Activated Workspace",
+        description="Intelligent Digital Launch Engine (I.D.L.E.) - Acoustic Workspace Orchestrator",
     )
     parser.add_argument("--hud", action="store_true", help="Launch interactive Terminal HUD (default)")
     parser.add_argument("--daemon", action="store_true", help="Run headlessly in the background")
@@ -75,8 +72,32 @@ def main() -> None:
     parser.add_argument("--calibrate", action="store_true", help="Calibrate microphone for room noise")
     parser.add_argument("--list-devices", action="store_true", help="List audio input devices")
     parser.add_argument("--device", type=int, default=None, help="Microphone input device index")
+    parser.add_argument("--autostart", action="store_true", help="Enable automatic startup with Windows")
+    parser.add_argument("--remove-autostart", action="store_true", help="Disable automatic startup with Windows")
+    parser.add_argument("--status", action="store_true", help="Check system status and autostart configuration")
 
     args = parser.parse_args()
+
+    if args.autostart:
+        success = enable_autostart()
+        if success:
+            print("[OK] I.D.L.E. added to Windows Startup folder. It will launch automatically on boot.")
+        else:
+            print("[FAIL] Could not register shortcut in Windows Startup folder.")
+        sys.exit(0 if success else 1)
+
+    if args.remove_autostart:
+        success = disable_autostart()
+        if success:
+            print("[OK] I.D.L.E. removed from Windows Startup folder.")
+        else:
+            print("[FAIL] Could not remove shortcut from Windows Startup folder.")
+        sys.exit(0 if success else 1)
+
+    if args.status:
+        autostart_state = "ENABLED" if is_autostart_enabled() else "DISABLED"
+        print(f"I.D.L.E. Autostart on Windows Boot: {autostart_state}")
+        sys.exit(0)
 
     if args.list_devices:
         print_devices()
@@ -106,8 +127,7 @@ def main() -> None:
         detector.start()
 
         def _on_trigger_daemon(ev: LaunchTriggeredEvent) -> None:
-            print(f"[I.D.L.E.] Trigger received via {ev.trigger_source}! Initializing protocol...")
-            voice.play_activation_sequence()
+            print(f"[I.D.L.E.] Clap trigger confirmed! Launching workspace...")
             executor.launch_all()
             detector.trigger_cooldown()
 
