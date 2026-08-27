@@ -3,9 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-import webbrowser
 import sounddevice as sd
-import uvicorn
 
 from idle_engine.audio.detector import AudioDetector
 from idle_engine.audio.voice import VoiceEngine
@@ -14,7 +12,6 @@ from idle_engine.core.events import EventBus, LaunchTriggeredEvent
 from idle_engine.launcher.executor import LaunchExecutor
 from idle_engine.launcher.registry import AppRegistry
 from idle_engine.ui.cli import TerminalHUD
-from idle_engine.ui.web import create_app
 
 
 def print_devices() -> None:
@@ -29,7 +26,7 @@ def print_devices() -> None:
 
 def run_calibrate(config: IdleConfig) -> None:
     print("\n--- I.D.L.E. Room Noise Calibration ---")
-    print("Measuring ambient background noise for 2 seconds. Please remain silent...")
+    print("Measuring ambient background noise for 1.5 seconds. Please remain silent...")
     event_bus = EventBus()
     detector = AudioDetector(config.audio, event_bus)
     detector._calibrate_sync()
@@ -72,14 +69,12 @@ def main() -> None:
         prog="idle-engine",
         description="Intelligent Digital Launch Engine (I.D.L.E.) - Tony Stark Clap-Activated Workspace",
     )
-    parser.add_argument("--hud", action="store_true", help="Launch interactive Terminal HUD")
-    parser.add_argument("--web", action="store_true", help="Launch Web Mission Control interface")
+    parser.add_argument("--hud", action="store_true", help="Launch interactive Terminal HUD (default)")
     parser.add_argument("--daemon", action="store_true", help="Run headlessly in the background")
     parser.add_argument("--test-launch", action="store_true", help="Trigger launch protocol immediately")
     parser.add_argument("--calibrate", action="store_true", help="Calibrate microphone for room noise")
     parser.add_argument("--list-devices", action="store_true", help="List audio input devices")
     parser.add_argument("--device", type=int, default=None, help="Microphone input device index")
-    parser.add_argument("--port", type=int, default=8765, help="Web server port (default: 8765)")
 
     args = parser.parse_args()
 
@@ -107,34 +102,6 @@ def main() -> None:
     executor = LaunchExecutor(config.apps, event_bus)
     voice = VoiceEngine(config.voice)
 
-    if args.web:
-        port = args.port or config.server.port
-        host = config.server.host
-        detector.start()
-
-        def _on_trigger(ev: LaunchTriggeredEvent) -> None:
-            voice.play_activation_sequence()
-            executor.launch_all()
-            detector.trigger_cooldown()
-
-        event_bus.subscribe(LaunchTriggeredEvent, _on_trigger)
-
-        print(f"\n=======================================================")
-        print(f"  ⚡ I.D.L.E. Web Mission Control Online")
-        print(f"  📍 http://{host}:{port}")
-        print(f"  🎙️ Microphone: {detector.status.input_device_name}")
-        print(f"  ⚡ Ready for acoustic clap triggers!")
-        print(f"=======================================================\n")
-        
-        webbrowser.open(f"http://{host}:{port}")
-        app = create_app(config, detector, executor, voice, event_bus)
-        try:
-            uvicorn.run(app, host=host, port=port, log_level="warning")
-        finally:
-            detector.stop()
-            event_bus.stop()
-        sys.exit(0)
-
     if args.daemon:
         detector.start()
 
@@ -154,7 +121,6 @@ def main() -> None:
             event_bus.stop()
         sys.exit(0)
 
-    # Default to Terminal HUD
     hud = TerminalHUD(config, detector, executor, voice, event_bus)
     hud.run()
     event_bus.stop()

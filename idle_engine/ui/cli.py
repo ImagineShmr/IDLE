@@ -10,7 +10,6 @@ from rich.console import Console, Group
 from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress import BarColumn, Progress, TextColumn
 from rich.table import Table
 from rich.text import Text
 
@@ -47,9 +46,14 @@ class TerminalHUD:
         self.running = True
 
         self.current_peak = 0.0
+        self.current_filt_peak = 0.0
         self.current_rms = 0.0
-        self.current_crest = 0.0
+        self.current_crest = 1.0
+        self.current_in_band = 0.0
+        self.last_impulse_flash = 0.0
+
         self.log_messages: List[str] = []
+        self.scroll_offset: int = 0
 
         self.event_bus.subscribe(AudioFrameEvent, self._on_audio_frame)
         self.event_bus.subscribe(ClapDetectedEvent, self._on_clap_detected)
@@ -59,16 +63,23 @@ class TerminalHUD:
 
     def _on_audio_frame(self, event: AudioFrameEvent) -> None:
         self.current_peak = event.metrics.peak
+        self.current_filt_peak = event.metrics.filt_peak
         self.current_rms = event.metrics.rms
         self.current_crest = event.metrics.crest_factor
+        self.current_in_band = event.metrics.in_band_ratio
+        if event.metrics.is_transient:
+            self.last_impulse_flash = time.time()
 
     def _on_clap_detected(self, event: ClapDetectedEvent) -> None:
+        pattern_desc = "Double Clap 1/2" if event.clap_index == 1 else "Double Clap 2/2 CONFIRMED"
+        if event.pattern == "SINGLE_CLAP":
+            pattern_desc = "Single Clap TRIGGERED"
         self._add_log(
-            f"[bold yellow]⚡ CLAP #{event.clap_index}[/] registered (Peak: {event.peak:.2f}, Crest: {event.crest_factor:.1f})"
+            f"[bold yellow]⚡ CLAP #{event.clap_index}[/] ({pattern_desc}) [dim]Peak: {event.peak:.2f}, Crest: {event.crest_factor:.1f}[/]"
         )
 
     def _on_launch_triggered(self, event: LaunchTriggeredEvent) -> None:
-        self._add_log(f"[bold cyan]🚀 PROTOCOL FIRED[/] via {event.trigger_source}!")
+        self._add_log(f"[bold cyan]🚀 PROTOCOL FIRED[/] via {event.trigger_source}! \"Wake up, daddy is home.\"")
         self.voice.play_activation_sequence()
         self.executor.launch_all()
         self.detector.trigger_cooldown()
@@ -78,15 +89,18 @@ class TerminalHUD:
 
     def _on_launch_progress(self, event: LaunchProgressEvent) -> None:
         color = "green" if not event.error else "red"
-        self._add_log(f"  [{color}]•[/] {event.app_name} [{event.index}/{event.total}]: {event.status}")
+        status_text = event.status if not event.error else f"Error: {event.error}"
+        self._add_log(f"  [{color}]•[/] {event.app_name} [{event.index}/{event.total}]: {status_text}")
 
     def _add_log(self, msg: str) -> None:
         timestamp = time.strftime("%H:%M:%S")
         self.log_messages.append(f"[dim]{timestamp}[/] {msg}")
-        if len(self.log_messages) > 10:
+        if self.scroll_offset > 0:
+            self.scroll_offset += 1
+        if len(self.log_messages) > 300:
             self.log_messages.pop(0)
 
-    def _generate_vu_meter(self, level: float, threshold: float, width: int = 28) -> str:
+    def _generate_vu_meter(self, level: float, threshold: float, width: int = 24) -> str:
         clamped = max(0.0, min(1.0, level))
         fill_count = int(clamped * width)
         thresh_pos = int(max(0.0, min(1.0, threshold)) * width)
@@ -96,9 +110,9 @@ class TerminalHUD:
             if i == thresh_pos:
                 chars.append("[bold red]|[/]")
             elif i < fill_count:
-                if i > width * 0.75:
+                if i > width * 0.7:
                     chars.append("[red]█[/]")
-                elif i > width * 0.5:
+                elif i > width * 0.4:
                     chars.append("[yellow]█[/]")
                 else:
                     chars.append("[green]█[/]")
@@ -106,94 +120,189 @@ class TerminalHUD:
                 chars.append("[dim]░[/]")
         return "".join(chars)
 
+    def _get_app_summary(self) -> str:
+        running_count = 0
+        total_count = len(self.config.apps)
+        for app in self.config.apps:
+            if app.process_match and self.executor.is_process_running(app.process_match):
+                running_count += 1
+        return f"[bold green]{running_count} Running[/], [dim]{total_count - running_count} Ready[/]"
+
     def _build_layout(self) -> Layout:
+        height = max(18, self.console.size.height)
+        
+        middle_size = 9
+        header_size = 3
+        footer_controls_size = 3
+        log_panel_size = max(5, height - header_size - middle_size - footer_controls_size)
+
         layout = Layout()
         layout.split_column(
-            Layout(name="header", size=3),
-            Layout(name="body", size=14),
-            Layout(name="footer", size=8),
+            Layout(name="header", size=header_size),
+            Layout(name="middle", size=middle_size),
+            Layout(name="logs", size=log_panel_size),
+            Layout(name="controls", size=footer_controls_size),
         )
-        layout["body"].split_row(
+
+        layout["middle"].split_row(
             Layout(name="vu_panel", ratio=1),
             Layout(name="status_panel", ratio=1),
         )
 
+        # Header
         header_text = Text()
         header_text.append("⚡ I.D.L.E. - INTELLIGENT DIGITAL LAUNCH ENGINE", style="bold cyan")
         header_text.append(" | ", style="dim")
         header_text.append('"Wake up, daddy is home"', style="italic gold1")
-        layout["header"].update(Panel(Align.center(header_text), border_style="cyan"))
+        layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
 
+        # Audio Signal Panel
         thresh = self.detector.status.peak_threshold
-        vu_bar = self._generate_vu_meter(self.current_peak, thresh, width=26)
-        vu_text = Text.from_markup(
-            f"\n  [bold cyan]Input Level :[/] [{vu_bar}]\n"
-            f"  [dim]Peak Level  :[/] {self.current_peak:5.2f} (Threshold: {thresh:4.2f})\n"
-            f"  [dim]RMS Energy  :[/] {self.current_rms:5.3f} (Noise: {self.detector.status.baseline_noise_rms:5.3f})\n"
-            f"  [dim]Crest Factor:[/] {self.current_crest:5.1f} (Threshold: {self.detector.status.crest_threshold:4.1f})\n\n"
-            f"  [dim]Mode        :[/] [bold green]{self.config.audio.pattern.value}[/]"
-        )
-        layout["vu_panel"].update(Panel(vu_text, title="[bold]Acoustic Signal[/]", border_style="green"))
+        vu_bar = self._generate_vu_meter(self.current_peak, thresh, width=22)
+        flash_active = (time.time() - self.last_impulse_flash) < 0.25
+        flash_indicator = " [bold red blink]⚡ IMPULSE![/]" if flash_active else ""
 
-        state_colors = {
-            EngineState.IDLE: "dim white",
-            EngineState.LISTENING: "bold green",
-            EngineState.CLAP_PENDING: "bold yellow",
-            EngineState.LAUNCHING: "bold cyan",
-            EngineState.COOLDOWN: "bold magenta",
-            EngineState.CALIBRATING: "bold blue",
-            EngineState.PAUSED: "dim yellow",
+        vu_text = Text.from_markup(
+            f"  [bold cyan]Input Level :[/] [{vu_bar}]{flash_indicator}\n"
+            f"  [dim]Peak Level  :[/] {self.current_peak:5.2f}  (Threshold: [bold red]{thresh:4.2f}[/])\n"
+            f"  [dim]RMS Energy  :[/] {self.current_rms:5.3f}  (Noise: {self.detector.status.baseline_noise_rms:5.3f})\n"
+            f"  [dim]Crest Ratio :[/] {self.current_crest:5.1f}  (Threshold: {self.detector.status.crest_threshold:4.1f})\n"
+            f"  [dim]In-Band (1-4.5k):[/] {int(self.current_in_band * 100):3d}%"
+        )
+        layout["vu_panel"].update(Panel(vu_text, title="[bold green]Acoustic Signal[/]", border_style="green", padding=(0, 1)))
+
+        # Live Status Panel
+        state = self.detector.status.state
+        state_displays = {
+            EngineState.IDLE: ("[dim]IDLE (Paused)[/]", "dim"),
+            EngineState.LISTENING: ("[bold green]● LISTENING (Waiting for clap)[/]", "green"),
+            EngineState.CLAP_PENDING: ("[bold yellow blink]⚡ CLAP 1 REGISTERED (Clap again!)[/]", "yellow"),
+            EngineState.LAUNCHING: ("[bold cyan blink]🚀 LAUNCHING WORKSPACE PROTOCOL[/]", "cyan"),
+            EngineState.COOLDOWN: ("[bold magenta]⏳ COOLDOWN (Safety guard)[/]", "magenta"),
+            EngineState.CALIBRATING: ("[bold blue]⚙ CALIBRATING (Measuring room)[/]", "blue"),
+            EngineState.PAUSED: ("[dim yellow]⏸ PAUSED[/]", "yellow"),
         }
-        state_color = state_colors.get(self.detector.status.state, "white")
-        state_str = self.detector.status.state.value
+        state_text, border_color = state_displays.get(state, (str(state.value), "white"))
+        app_summary = self._get_app_summary()
 
         status_text = Text.from_markup(
-            f"\n  [bold]Engine State :[/] [{state_color}]{state_str}[/]\n"
-            f"  [bold]Input Device :[/] {self.detector.status.input_device_name[:24]}\n"
-            f"  [bold]Clap Count   :[/] {self.detector.status.clap_count_session}\n"
-            f"  [bold]Target Apps  :[/] {len([a for a in self.config.apps if a.enabled])} Enabled\n"
-            f"  [bold]Voice Engine :[/] {'[green]ON[/]' if self.config.voice.enabled else '[dim]OFF[/]'}\n"
+            f"  [bold]State      :[/] {state_text}\n"
+            f"  [bold]Pattern    :[/] [bold cyan]{self.config.audio.pattern.value}[/]\n"
+            f"  [bold]Clap Count :[/] [bold yellow]{self.detector.status.clap_count_session}[/] claps\n"
+            f"  [bold]Apps Status:[/] {app_summary}\n"
+            f"  [bold]Mic Device :[/] {self.detector.status.input_device_name[:24]}"
         )
-        layout["status_panel"].update(Panel(status_text, title="[bold]System Status[/]", border_style="cyan"))
+        layout["status_panel"].update(Panel(status_text, title="[bold cyan]Live System Status[/]", border_style=border_color, padding=(0, 1)))
 
-        log_content = "\n".join(self.log_messages[-5:]) if self.log_messages else "[dim]Awaiting acoustic trigger...[/]"
-        footer_text = Text.from_markup(
-            f"{log_content}\n\n"
-            f"[bold cyan]Hotkeys:[/] [bold][T][/] Test Launch  |  [bold][C][/] Calibrate Noise  |  [bold][P][/] Toggle 1/2 Clap  |  [bold][Q][/] Quit"
+        # Event Log with Scroll Support
+        available_log_lines = max(2, log_panel_size - 2)
+        total_logs = len(self.log_messages)
+
+        if total_logs == 0:
+            log_display = "[dim]Awaiting acoustic impulses... (Clap your hands to test)[/]"
+            scroll_status = "[dim]• Live[/]"
+        else:
+            max_offset = max(0, total_logs - available_log_lines)
+            self.scroll_offset = max(0, min(self.scroll_offset, max_offset))
+
+            end_idx = total_logs - self.scroll_offset
+            start_idx = max(0, end_idx - available_log_lines)
+            visible_slice = self.log_messages[start_idx:end_idx]
+            log_display = "\n".join(visible_slice)
+
+            if self.scroll_offset > 0:
+                scroll_status = f"[bold yellow]• Scrolled ({start_idx + 1}-{end_idx} of {total_logs}, use ↑/↓)[/]"
+            else:
+                scroll_status = f"[dim]• Live ({total_logs} events)[/]"
+
+        layout["logs"].update(
+            Panel(
+                Text.from_markup(log_display),
+                title=f"[bold]Event Stream & Telemetry[/] {scroll_status}",
+                border_style="blue",
+                padding=(0, 1),
+            )
         )
-        layout["footer"].update(Panel(footer_text, title="[bold]Live Event Stream & Controls[/]", border_style="blue"))
+
+        # Pinned Bottom Controls Bar
+        controls_markup = (
+            "[bold cyan][T][/] Test Launch  |  "
+            "[bold cyan][C][/] Calibrate  |  "
+            "[bold cyan][P][/] Toggle Pattern  |  "
+            "[bold cyan][+][/]/[bold cyan][-][/] Sensitivity  |  "
+            "[bold cyan][↑][/]/[bold cyan][↓][/] Scroll  |  "
+            "[bold cyan][Q][/] Quit"
+        )
+        layout["controls"].update(
+            Panel(Align.center(Text.from_markup(controls_markup)), border_style="dim white", padding=(0, 1))
+        )
 
         return layout
 
     def _handle_keys(self) -> None:
-        if msvcrt.kbhit():
-            key = msvcrt.getch()
-            if key in (b"q", b"Q", b"\x03"):
+        while msvcrt.kbhit():
+            ch = msvcrt.getch()
+            if ch in (b"\x00", b"\xe0"):
+                # Extended key sequence
+                ext = msvcrt.getch()
+                if ext == b"H":  # Up arrow
+                    self.scroll_offset += 3
+                elif ext == b"P":  # Down arrow
+                    self.scroll_offset = max(0, self.scroll_offset - 3)
+                elif ext == b"I":  # Page Up
+                    self.scroll_offset += 10
+                elif ext == b"Q":  # Page Down
+                    self.scroll_offset = max(0, self.scroll_offset - 10)
+                elif ext == b"G":  # Home
+                    self.scroll_offset = max(0, len(self.log_messages) - 5)
+                elif ext == b"O":  # End
+                    self.scroll_offset = 0
+            elif ch in (b"q", b"Q", b"\x03"):
                 self.running = False
-            elif key in (b"t", b"T"):
-                self._add_log("[bold green]Manual Trigger Triggered by User[/]")
+            elif ch in (b"t", b"T"):
+                self._add_log("[bold green]Manual Launch Triggered via Keyboard [T][/]")
                 self.event_bus.publish(
                     LaunchTriggeredEvent(trigger_source="KEYBOARD_TEST", timestamp=time.time())
                 )
-            elif key in (b"c", b"C"):
-                self._add_log("[bold blue]Running room noise calibration...[/]")
+            elif ch in (b"c", b"C"):
+                self._add_log("[bold blue]Starting room noise calibration (remain quiet for 1.5s)...[/]")
                 self.detector._calibrate_sync()
-                self._add_log(f"[bold blue]Calibration done:[/] Peak={self.detector.status.peak_threshold:.2f}")
-            elif key in (b"p", b"P"):
+                self._add_log(
+                    f"[bold blue]Calibration completed:[/] Peak={self.detector.status.peak_threshold:.2f}, Crest={self.detector.status.crest_threshold:.1f}"
+                )
+            elif ch in (b"p", b"P"):
                 if self.config.audio.pattern == ClapPattern.DOUBLE_CLAP:
                     self.config.audio.pattern = ClapPattern.SINGLE_CLAP
                 else:
                     self.config.audio.pattern = ClapPattern.DOUBLE_CLAP
-                self._add_log(f"Pattern switched to [bold]{self.config.audio.pattern.value}[/]")
+                self._add_log(f"Trigger pattern switched to [bold cyan]{self.config.audio.pattern.value}[/]")
+                self.config.save_to_file()
+            elif ch in (b"+", b"="):
+                new_thresh = max(0.02, round(self.detector.status.peak_threshold - 0.01, 3))
+                self.detector.status.peak_threshold = new_thresh
+                self.config.audio.peak_threshold = new_thresh
+                self._add_log(f"Sensitivity increased: Peak threshold = [bold red]{new_thresh:.2f}[/]")
+                self.config.save_to_file()
+            elif ch in (b"-", b"_"):
+                new_thresh = round(self.detector.status.peak_threshold + 0.01, 3)
+                self.detector.status.peak_threshold = new_thresh
+                self.config.audio.peak_threshold = new_thresh
+                self._add_log(f"Sensitivity decreased: Peak threshold = [bold red]{new_thresh:.2f}[/]")
+                self.config.save_to_file()
+            elif ch in (b"k", b"K", b"w", b"W"):
+                self.scroll_offset += 1
+            elif ch in (b"j", b"J", b"s", b"S"):
+                self.scroll_offset = max(0, self.scroll_offset - 1)
 
     def run(self) -> None:
         self.detector.start()
-        self._add_log("[bold green]I.D.L.E. Online and Listening[/]")
+        self._add_log("[bold green]I.D.L.E. Engine Online & Listening for Acoustic Impulses[/]")
+        self._add_log(f"Active Pattern: [bold cyan]{self.config.audio.pattern.value}[/] | Microphone: {self.detector.status.input_device_name}")
 
-        with Live(self._build_layout(), refresh_per_second=15, console=self.console, screen=True) as live:
+        with Live(self._build_layout(), refresh_per_second=20, console=self.console, screen=True) as live:
             while self.running:
                 self._handle_keys()
                 live.update(self._build_layout())
-                time.sleep(0.06)
+                time.sleep(0.05)
 
         self.detector.stop()

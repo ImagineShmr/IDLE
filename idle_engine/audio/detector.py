@@ -185,16 +185,15 @@ class AudioDetector:
     def _timeout_monitor(self) -> None:
         max_interval = self.config.max_clap_interval_ms / 1000.0
         while self._running:
-            time.sleep(0.05)
+            time.sleep(0.04)
             now = time.time()
             with self._lock:
                 if self.status.state == EngineState.CLAP_PENDING:
                     if now - self._first_clap_time > max_interval:
-                        self._set_state(EngineState.LISTENING, "Second clap timeout")
+                        self._set_state(EngineState.LISTENING, "Second clap timed out")
 
     def _calibrate_sync(self) -> None:
         self._set_state(EngineState.CALIBRATING, "Measuring ambient room noise")
-        frames: list[np.ndarray] = []
         duration = self.config.calibration_duration_sec
         samples_needed = int(self.config.sample_rate * duration)
 
@@ -208,9 +207,11 @@ class AudioDetector:
             )
             sd.wait()
             peak, crest, rise = self.dsp.calibrate([audio_data[:, 0]])
-            self.status.peak_threshold = max(0.12, peak)
-            self.status.crest_threshold = max(2.8, crest)
+            self.status.peak_threshold = max(0.06, peak)
+            self.status.crest_threshold = max(2.4, crest)
             self.status.baseline_noise_rms = self.dsp.baseline_noise_rms
+            self.config.peak_threshold = self.status.peak_threshold
+            self.config.crest_threshold = self.status.crest_threshold
         except Exception:
             self.status.peak_threshold = self.config.peak_threshold
             self.status.crest_threshold = self.config.crest_threshold

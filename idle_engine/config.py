@@ -28,14 +28,14 @@ class AudioConfig:
     chunk_size: int = 1024
     low_cutoff_hz: float = 1000.0
     high_cutoff_hz: float = 4500.0
-    peak_threshold: float = 0.18
-    crest_threshold: float = 3.2
-    energy_rise_threshold: float = 2.5
+    peak_threshold: float = 0.08
+    crest_threshold: float = 2.5
+    energy_rise_threshold: float = 1.8
     pattern: ClapPattern = ClapPattern.DOUBLE_CLAP
-    min_clap_interval_ms: int = 150
-    max_clap_interval_ms: int = 800
+    min_clap_interval_ms: int = 120
+    max_clap_interval_ms: int = 850
     cooldown_ms: int = 2500
-    auto_calibrate: bool = True
+    auto_calibrate: bool = False
     calibration_duration_sec: float = 1.5
 
 
@@ -50,17 +50,9 @@ class VoiceConfig:
 
 
 @dataclass
-class ServerConfig:
-    host: str = "127.0.0.1"
-    port: int = 8765
-    open_browser_on_start: bool = False
-
-
-@dataclass
 class IdleConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
     voice: VoiceConfig = field(default_factory=VoiceConfig)
-    server: ServerConfig = field(default_factory=ServerConfig)
     apps: List[AppTargetConfig] = field(default_factory=list)
 
     @classmethod
@@ -201,9 +193,6 @@ class IdleConfig:
         voice_data = data.get("voice", {})
         voice_cfg = VoiceConfig(**voice_data)
 
-        server_data = data.get("server", {})
-        server_cfg = ServerConfig(**server_data)
-
         apps_data = data.get("apps", [])
         apps_list = []
         for a in apps_data:
@@ -214,7 +203,7 @@ class IdleConfig:
         if not apps_list:
             apps_list = cls.build_default_apps()
 
-        return cls(audio=audio_cfg, voice=voice_cfg, server=server_cfg, apps=apps_list)
+        return cls(audio=audio_cfg, voice=voice_cfg, apps=apps_list)
 
     def save_to_file(self, path: Optional[Path] = None) -> None:
         config_path = path or self.get_default_config_path()
