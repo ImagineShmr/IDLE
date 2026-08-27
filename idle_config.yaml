@@ -28,7 +28,7 @@ apps:
   - C:\ProjectDevelopment\IDLE
   enabled: true
   delay_ms: 200
-  process_match: Antigravity.exe
+  process_match: null
   working_directory: C:\ProjectDevelopment\IDLE
 - name: Zed
   target: C:\Users\shahm\AppData\Local\Programs\Zed\bin\Zed.exe
@@ -37,7 +37,7 @@ apps:
   - C:\ProjectDevelopment\IDLE
   enabled: true
   delay_ms: 200
-  process_match: Zed.exe
+  process_match: null
   working_directory: C:\ProjectDevelopment\IDLE
 - name: Firefox
   target: C:\Program Files\Mozilla Firefox\firefox.exe
@@ -45,7 +45,7 @@ apps:
   args: []
   enabled: true
   delay_ms: 300
-  process_match: firefox.exe
+  process_match: null
 - name: YT Music
   target: C:\Program Files\Google\Chrome\Application\chrome.exe
   app_type: EXECUTABLE
@@ -53,7 +53,7 @@ apps:
   - --app=https://music.youtube.com
   enabled: true
   delay_ms: 300
-  process_match: chrome.exe
+  process_match: null
 - name: Google Keep
   target: C:\Program Files\Google\Chrome\Application\chrome.exe
   app_type: EXECUTABLE
@@ -61,4 +61,4 @@ apps:
   - --app=https://keep.google.com
   enabled: true
   delay_ms: 300
-  process_match: chrome.exe
+  process_match: null

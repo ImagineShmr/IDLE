@@ -107,7 +107,7 @@ class IdleConfig:
                 args=[cwd],
                 enabled=True,
                 delay_ms=200,
-                process_match="Antigravity.exe",
+                process_match=None,
                 working_directory=cwd,
             ),
             AppTargetConfig(
@@ -117,7 +117,7 @@ class IdleConfig:
                 args=[cwd],
                 enabled=True,
                 delay_ms=200,
-                process_match="Zed.exe",
+                process_match=None,
                 working_directory=cwd,
             ),
             AppTargetConfig(
@@ -127,7 +127,7 @@ class IdleConfig:
                 args=[],
                 enabled=True,
                 delay_ms=300,
-                process_match="firefox.exe",
+                process_match=None,
             ),
         ]
 
@@ -140,7 +140,7 @@ class IdleConfig:
                     args=["--app=https://music.youtube.com"],
                     enabled=True,
                     delay_ms=300,
-                    process_match=browser_proc,
+                    process_match=None,
                 )
             )
             apps.append(
@@ -151,7 +151,7 @@ class IdleConfig:
                     args=["--app=https://keep.google.com"],
                     enabled=True,
                     delay_ms=300,
-                    process_match=browser_proc,
+                    process_match=None,
                 )
             )
         else:
@@ -163,6 +163,7 @@ class IdleConfig:
                     args=[],
                     enabled=True,
                     delay_ms=300,
+                    process_match=None,
                 )
             )
             apps.append(
@@ -173,6 +174,7 @@ class IdleConfig:
                     args=[],
                     enabled=True,
                     delay_ms=300,
+                    process_match=None,
                 )
             )
 
