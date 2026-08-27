@@ -1,0 +1,71 @@
+audio:
+  device_index: null
+  sample_rate: 44100
+  chunk_size: 1024
+  low_cutoff_hz: 1000.0
+  high_cutoff_hz: 4500.0
+  peak_threshold: 0.12
+  crest_threshold: 3.0
+  energy_rise_threshold: 2.5
+  pattern: DOUBLE_CLAP
+  min_clap_interval_ms: 150
+  max_clap_interval_ms: 800
+  cooldown_ms: 2500
+  auto_calibrate: true
+  calibration_duration_sec: 1.5
+voice:
+  enabled: true
+  phrase: Wake up, daddy is home. Initializing work protocols.
+  voice_index: 0
+  speech_rate: 175
+  volume: 1.0
+  play_arc_reactor_sfx: true
+server:
+  host: 127.0.0.1
+  port: 8765
+  open_browser_on_start: false
+apps:
+- name: Antigravity
+  target: C:\Users\shahm\AppData\Local\Programs\Antigravity\Antigravity.exe
+  app_type: EXECUTABLE
+  args:
+  - C:\ProjectDevelopment\IDLE
+  enabled: true
+  delay_ms: 200
+  process_match: Antigravity.exe
+  working_directory: C:\ProjectDevelopment\IDLE
+- name: Zed
+  target: C:\Users\shahm\AppData\Local\Programs\Zed\bin\Zed.exe
+  app_type: EXECUTABLE
+  args:
+  - C:\ProjectDevelopment\IDLE
+  enabled: true
+  delay_ms: 200
+  process_match: Zed.exe
+  working_directory: C:\ProjectDevelopment\IDLE
+- name: Firefox
+  target: C:\Program Files\Mozilla Firefox\firefox.exe
+  app_type: EXECUTABLE
+  args: []
+  enabled: true
+  delay_ms: 300
+  process_match: firefox.exe
+  working_directory: null
+- name: YT Music
+  target: C:\Program Files\Google\Chrome\Application\chrome.exe
+  app_type: EXECUTABLE
+  args:
+  - --app=https://music.youtube.com
+  enabled: true
+  delay_ms: 300
+  process_match: music.youtube.com
+  working_directory: null
+- name: Google Keep
+  target: C:\Program Files\Google\Chrome\Application\chrome.exe
+  app_type: EXECUTABLE
+  args:
+  - --app=https://keep.google.com
+  enabled: true
+  delay_ms: 300
+  process_match: keep.google.com
+  working_directory: null

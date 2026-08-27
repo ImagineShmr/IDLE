@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+import webbrowser
+from typing import List, Optional
+import psutil
+
+from idle_engine.config import AppTargetConfig
+from idle_engine.core.events import EventBus, LaunchProgressEvent
+from idle_engine.core.state import AppType
+
+
+class LaunchExecutor:
+    def __init__(self, apps: List[AppTargetConfig], event_bus: EventBus) -> None:
+        self.apps = apps
+        self.event_bus = event_bus
+
+    def is_process_running(self, process_match: str) -> bool:
+        match_lower = process_match.lower()
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            try:
+                name = proc.info.get("name") or ""
+                if match_lower in name.lower():
+                    return True
+                cmdline = proc.info.get("cmdline") or []
+                if any(match_lower in str(arg).lower() for arg in cmdline):
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return False
+
+    def launch_app(self, app: AppTargetConfig, force: bool = False) -> tuple[bool, str]:
+        if not app.enabled:
+            return False, "Disabled"
+
+        if app.app_type == AppType.URL:
+            try:
+                webbrowser.open(app.target, new=2)
+                return True, "Opened URL"
+            except Exception as e:
+                return False, f"URL Error: {e}"
+
+        if app.app_type == AppType.EXECUTABLE:
+            if not os.path.exists(app.target):
+                return False, f"Target not found: {app.target}"
+
+            if not force and app.process_match and self.is_process_running(app.process_match):
+                if "antigravity" in app.name.lower() or "zed" in app.name.lower():
+                    pass
+                else:
+                    return True, "Already running"
+
+            try:
+                cmd = [app.target] + app.args
+                cwd = app.working_directory if app.working_directory and os.path.exists(app.working_directory) else None
+                creation_flags = 0
+                if os.name == "nt":
+                    creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    creationflags=creation_flags,
+                    close_fds=True,
+                )
+                return True, "Launched"
+            except Exception as e:
+                return False, f"Launch Error: {e}"
+
+        if app.app_type == AppType.COMMAND:
+            try:
+                creation_flags = 0
+                if os.name == "nt":
+                    creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                subprocess.Popen(
+                    app.target,
+                    shell=True,
+                    cwd=app.working_directory,
+                    creationflags=creation_flags,
+                )
+                return True, "Executed"
+            except Exception as e:
+                return False, f"Command Error: {e}"
+
+        return False, "Unknown app type"
+
+    def launch_all(self, force: bool = False) -> List[tuple[str, bool, str]]:
+        results: List[tuple[str, bool, str]] = []
+        enabled_apps = [a for a in self.apps if a.enabled]
+        total = len(enabled_apps)
+
+        for idx, app in enumerate(enabled_apps, start=1):
+            success, msg = self.launch_app(app, force=force)
+            results.append((app.name, success, msg))
+            self.event_bus.publish(
+                LaunchProgressEvent(
+                    app_name=app.name,
+                    status=msg,
+                    index=idx,
+                    total=total,
+                    error=None if success else msg,
+                )
+            )
+            if app.delay_ms > 0 and idx < total:
+                time.sleep(app.delay_ms / 1000.0)
+
+        return results
