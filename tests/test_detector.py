@@ -40,7 +40,7 @@ def test_detector_double_clap_sequence():
     
     time.sleep(0.05)
     assert len(triggers) == 1
-    assert triggers[0].trigger_source == "DOUBLE_CLAP"
+    assert "DOUBLE_CLAP" in triggers[0].trigger_source
     event_bus.stop()
 
 

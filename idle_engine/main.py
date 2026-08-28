@@ -10,6 +10,7 @@ from idle_engine.audio.voice import VoiceEngine
 from idle_engine.autostart import disable_autostart, enable_autostart, is_autostart_enabled
 from idle_engine.config import IdleConfig
 from idle_engine.core.events import EventBus, LaunchTriggeredEvent
+from idle_engine.core.state import TriggerMode
 from idle_engine.launcher.executor import LaunchExecutor
 from idle_engine.launcher.registry import AppRegistry
 from idle_engine.ui.cli import TerminalHUD
@@ -29,7 +30,7 @@ def run_calibrate(config: IdleConfig) -> None:
     print("\n--- I.D.L.E. Room Noise Calibration ---")
     print("Measuring ambient background noise for 1.5 seconds. Please remain silent...")
     event_bus = EventBus()
-    detector = AudioDetector(config.audio, event_bus)
+    detector = AudioDetector(config.audio, event_bus, keywords_config=config.keywords)
     detector._calibrate_sync()
     print("\nCalibration Results:")
     print(f"  Baseline Noise RMS : {detector.status.baseline_noise_rms:.4f}")
@@ -64,7 +65,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(
         prog="idle-engine",
-        description="Intelligent Digital Launch Engine (I.D.L.E.) - Acoustic Workspace Orchestrator",
+        description="Intelligent Digital Launch Engine (I.D.L.E.) - Acoustic & Voice Workspace Orchestrator",
     )
     parser.add_argument("--hud", action="store_true", help="Launch interactive Terminal HUD (default)")
     parser.add_argument("--daemon", action="store_true", help="Run headlessly in the background")
@@ -72,6 +73,7 @@ def main() -> None:
     parser.add_argument("--calibrate", action="store_true", help="Calibrate microphone for room noise")
     parser.add_argument("--list-devices", action="store_true", help="List audio input devices")
     parser.add_argument("--device", type=int, default=None, help="Microphone input device index")
+    parser.add_argument("--mode", choices=["HYBRID", "VOICE_ONLY", "CLAP_ONLY"], help="Set trigger mode")
     parser.add_argument("--autostart", action="store_true", help="Enable automatic startup with Windows")
     parser.add_argument("--remove-autostart", action="store_true", help="Disable automatic startup with Windows")
     parser.add_argument("--status", action="store_true", help="Check system status and autostart configuration")
@@ -107,6 +109,9 @@ def main() -> None:
     if args.device is not None:
         config.audio.device_index = args.device
 
+    if args.mode:
+        config.keywords.trigger_mode = TriggerMode(args.mode)
+
     registry = AppRegistry(config.apps)
     registry.resolve_missing_paths()
 
@@ -119,7 +124,7 @@ def main() -> None:
         sys.exit(0)
 
     event_bus = EventBus()
-    detector = AudioDetector(config.audio, event_bus)
+    detector = AudioDetector(config.audio, event_bus, keywords_config=config.keywords)
     executor = LaunchExecutor(config.apps, event_bus)
     voice = VoiceEngine(config.voice)
 
@@ -127,12 +132,12 @@ def main() -> None:
         detector.start()
 
         def _on_trigger_daemon(ev: LaunchTriggeredEvent) -> None:
-            print(f"[I.D.L.E.] Clap trigger confirmed! Launching workspace...")
+            print(f"[I.D.L.E.] Trigger confirmed ({ev.trigger_source})! Launching workspace...")
             executor.launch_all()
             detector.trigger_cooldown()
 
         event_bus.subscribe(LaunchTriggeredEvent, _on_trigger_daemon)
-        print(f"[I.D.L.E.] Daemon active on {detector.status.input_device_name}. Press Ctrl+C to terminate.")
+        print(f"[I.D.L.E.] Daemon active ({config.keywords.trigger_mode.value}) on {detector.status.input_device_name}. Press Ctrl+C to terminate.")
         try:
             while True:
                 time.sleep(1)

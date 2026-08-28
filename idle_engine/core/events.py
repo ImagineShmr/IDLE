@@ -25,6 +25,13 @@ class ClapDetectedEvent:
 
 
 @dataclass(frozen=True)
+class VoiceKeywordDetectedEvent:
+    keyword: str
+    confidence: float
+    timestamp: float
+
+
+@dataclass(frozen=True)
 class LaunchTriggeredEvent:
     trigger_source: str
     timestamp: float

@@ -2,25 +2,33 @@ from __future__ import annotations
 
 import time
 import threading
-from typing import Optional
+from typing import Any, Optional
 import numpy as np
 import sounddevice as sd
 
-from idle_engine.config import AudioConfig
+from idle_engine.audio.dsp import AcousticDSP
+from idle_engine.audio.voice_keyword import VoiceKeywordDetector
+from idle_engine.config import AudioConfig, VoiceKeywordConfig
 from idle_engine.core.events import (
     AudioFrameEvent,
     ClapDetectedEvent,
     EventBus,
     LaunchTriggeredEvent,
     StateChangedEvent,
+    VoiceKeywordDetectedEvent,
 )
-from idle_engine.core.state import ClapPattern, EngineState, EngineStatus
-from idle_engine.audio.dsp import AcousticDSP
+from idle_engine.core.state import ClapPattern, EngineState, EngineStatus, TriggerMode
 
 
 class AudioDetector:
-    def __init__(self, config: AudioConfig, event_bus: EventBus) -> None:
+    def __init__(
+        self,
+        config: AudioConfig,
+        event_bus: EventBus,
+        keywords_config: Optional[VoiceKeywordConfig] = None,
+    ) -> None:
         self.config = config
+        self.keywords_config = keywords_config or VoiceKeywordConfig()
         self.event_bus = event_bus
         self.dsp = AcousticDSP(
             sample_rate=config.sample_rate,
@@ -30,9 +38,21 @@ class AudioDetector:
 
         self.status = EngineStatus(
             state=EngineState.IDLE,
+            trigger_mode=self.keywords_config.trigger_mode,
             peak_threshold=config.peak_threshold,
             crest_threshold=config.crest_threshold,
         )
+
+        self._keyword_detector: Optional[VoiceKeywordDetector] = None
+        if self.keywords_config.enabled:
+            self._keyword_detector = VoiceKeywordDetector(
+                keywords=self.keywords_config.keywords,
+                event_bus=self.event_bus,
+                min_confidence=self.keywords_config.min_confidence,
+                enabled=(self.keywords_config.trigger_mode != TriggerMode.CLAP_ONLY),
+            )
+
+        self.event_bus.subscribe(VoiceKeywordDetectedEvent, self._on_voice_keyword)
 
         self._stream: Optional[sd.InputStream] = None
         self._running = False
@@ -40,6 +60,25 @@ class AudioDetector:
         self._first_clap_time: float = 0.0
         self._last_trigger_time: float = 0.0
         self._monitor_thread: Optional[threading.Thread] = None
+
+    def _on_voice_keyword(self, event: VoiceKeywordDetectedEvent) -> None:
+        if self.status.trigger_mode == TriggerMode.CLAP_ONLY:
+            return
+        with self._lock:
+            self.status.voice_trigger_count += 1
+            now = event.timestamp
+            self._last_trigger_time = now
+            self._set_state(EngineState.LAUNCHING, f'Keyword "{event.keyword}" detected')
+
+    def set_trigger_mode(self, mode: TriggerMode) -> None:
+        self.status.trigger_mode = mode
+        self.keywords_config.trigger_mode = mode
+        if self._keyword_detector:
+            if mode == TriggerMode.CLAP_ONLY:
+                self._keyword_detector.stop()
+            else:
+                if self._running:
+                    self._keyword_detector.start()
 
     def _set_state(self, new_state: EngineState, reason: str = "") -> None:
         old_state = self.status.state
@@ -74,6 +113,10 @@ class AudioDetector:
             callback=self._audio_callback,
         )
         self._stream.start()
+
+        if self._keyword_detector and self.status.trigger_mode != TriggerMode.CLAP_ONLY:
+            self._keyword_detector.start()
+
         self._set_state(EngineState.LISTENING, "Audio stream started")
 
         self._monitor_thread = threading.Thread(target=self._timeout_monitor, daemon=True)
@@ -81,6 +124,9 @@ class AudioDetector:
 
     def stop(self) -> None:
         self._running = False
+        if self._keyword_detector:
+            self._keyword_detector.stop()
+
         if self._stream:
             try:
                 self._stream.stop()
@@ -105,6 +151,9 @@ class AudioDetector:
         self.event_bus.publish(
             AudioFrameEvent(metrics=metrics, raw_peak=metrics.peak)
         )
+
+        if self.status.trigger_mode == TriggerMode.VOICE_ONLY:
+            return
 
         now = time.time()
         with self._lock:
@@ -179,44 +228,74 @@ class AudioDetector:
                     )
                 )
                 self.event_bus.publish(
-                    LaunchTriggeredEvent(trigger_source="DOUBLE_CLAP", timestamp=now)
+                    LaunchTriggeredEvent(
+                        trigger_source=f"DOUBLE_CLAP ({dt * 1000:.0f}ms)", timestamp=now
+                    )
+                )
+            elif dt > max_interval:
+                self._first_clap_time = now
+                self.status.clap_count_session += 1
+                self.status.last_clap_time = now
+                self._set_state(EngineState.CLAP_PENDING, "Clap interval exceeded; resetting clap 1")
+                self.event_bus.publish(
+                    ClapDetectedEvent(
+                        clap_index=1,
+                        pattern="DOUBLE_CLAP",
+                        peak=metrics.peak,
+                        crest_factor=metrics.crest_factor,
+                        timestamp=now,
+                    )
                 )
 
     def _timeout_monitor(self) -> None:
         max_interval = self.config.max_clap_interval_ms / 1000.0
         while self._running:
-            time.sleep(0.04)
+            time.sleep(0.02)
             now = time.time()
             with self._lock:
                 if self.status.state == EngineState.CLAP_PENDING:
                     if now - self._first_clap_time > max_interval:
-                        self._set_state(EngineState.LISTENING, "Second clap timed out")
-
-    def _calibrate_sync(self) -> None:
-        self._set_state(EngineState.CALIBRATING, "Measuring ambient room noise")
-        duration = self.config.calibration_duration_sec
-        samples_needed = int(self.config.sample_rate * duration)
-
-        try:
-            audio_data = sd.rec(
-                samples_needed,
-                samplerate=self.config.sample_rate,
-                channels=1,
-                device=self.config.device_index,
-                dtype="float32",
-            )
-            sd.wait()
-            peak, crest, rise = self.dsp.calibrate([audio_data[:, 0]])
-            self.status.peak_threshold = max(0.06, peak)
-            self.status.crest_threshold = max(2.4, crest)
-            self.status.baseline_noise_rms = self.dsp.baseline_noise_rms
-            self.config.peak_threshold = self.status.peak_threshold
-            self.config.crest_threshold = self.status.crest_threshold
-        except Exception:
-            self.status.peak_threshold = self.config.peak_threshold
-            self.status.crest_threshold = self.config.crest_threshold
+                        self._set_state(
+                            EngineState.LISTENING, "Second clap timed out; returning to LISTENING"
+                        )
+                elif self.status.state == EngineState.COOLDOWN:
+                    cooldown_sec = self.config.cooldown_ms / 1000.0
+                    if now - self._last_trigger_time >= cooldown_sec:
+                        self._set_state(EngineState.LISTENING, "Cooldown period ended")
 
     def trigger_cooldown(self) -> None:
         with self._lock:
             self._last_trigger_time = time.time()
-            self._set_state(EngineState.COOLDOWN, "Post-launch cooldown active")
+            self._set_state(EngineState.COOLDOWN, "Launch protocol triggered; cooldown active")
+
+    def _calibrate_sync(self, duration_sec: Optional[float] = None) -> None:
+        dur = duration_sec or self.config.calibration_duration_sec
+        self._set_state(EngineState.CALIBRATING, f"Calibrating room noise for {dur:.1f}s")
+        frames = []
+        num_chunks = int(dur * self.config.sample_rate / self.config.chunk_size)
+
+        def temp_callback(indata, frames_count, time_info, status):
+            frames.append(indata[:, 0].copy())
+
+        stream = sd.InputStream(
+            device=self.config.device_index,
+            channels=1,
+            samplerate=self.config.sample_rate,
+            blocksize=self.config.chunk_size,
+            dtype="float32",
+            callback=temp_callback,
+        )
+        stream.start()
+        time.sleep(dur)
+        stream.stop()
+        stream.close()
+
+        if frames:
+            suggested_peak, suggested_crest, suggested_rise = self.dsp.calibrate(frames)
+            self.status.baseline_noise_rms = self.dsp.baseline_noise_rms
+            self.status.peak_threshold = suggested_peak
+            self.status.crest_threshold = suggested_crest
+            self.config.peak_threshold = suggested_peak
+            self.config.crest_threshold = suggested_crest
+
+        self._set_state(EngineState.LISTENING, "Calibration completed")

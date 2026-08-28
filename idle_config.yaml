@@ -13,6 +13,15 @@ audio:
   cooldown_ms: 2500
   auto_calibrate: false
   calibration_duration_sec: 1.5
+keywords:
+  enabled: true
+  trigger_mode: HYBRID
+  keywords:
+  - wake up
+  - les gro
+  - lets go
+  - let's go
+  min_confidence: 0.5
 voice:
   enabled: false
   phrase: ""

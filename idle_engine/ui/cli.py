@@ -4,9 +4,10 @@ import msvcrt
 import os
 import sys
 import time
-from typing import Any, List, Optional
+from typing import List, Optional
+import numpy as np
 from rich.align import Align
-from rich.console import Console, Group
+from rich.console import Console
 from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
@@ -23,8 +24,9 @@ from idle_engine.core.events import (
     LaunchProgressEvent,
     LaunchTriggeredEvent,
     StateChangedEvent,
+    VoiceKeywordDetectedEvent,
 )
-from idle_engine.core.state import ClapPattern, EngineState
+from idle_engine.core.state import ClapPattern, EngineState, TriggerMode
 from idle_engine.launcher.executor import LaunchExecutor
 
 
@@ -50,6 +52,7 @@ class TerminalHUD:
         self.current_rms = 0.0
         self.current_crest = 1.0
         self.current_in_band = 0.0
+        self.current_speech_ratio = 0.0
         self.last_impulse_flash = 0.0
 
         self.log_messages: List[str] = []
@@ -57,6 +60,7 @@ class TerminalHUD:
 
         self.event_bus.subscribe(AudioFrameEvent, self._on_audio_frame)
         self.event_bus.subscribe(ClapDetectedEvent, self._on_clap_detected)
+        self.event_bus.subscribe(VoiceKeywordDetectedEvent, self._on_voice_keyword)
         self.event_bus.subscribe(LaunchTriggeredEvent, self._on_launch_triggered)
         self.event_bus.subscribe(StateChangedEvent, self._on_state_changed)
         self.event_bus.subscribe(LaunchProgressEvent, self._on_launch_progress)
@@ -77,6 +81,11 @@ class TerminalHUD:
             pattern_desc = "Single Clap TRIGGERED"
         self._add_log(
             f"[bold yellow]⚡ CLAP #{event.clap_index}[/] ({pattern_desc}) [dim]Peak: {event.peak:.2f}, Crest: {event.crest_factor:.1f}[/]"
+        )
+
+    def _on_voice_keyword(self, event: VoiceKeywordDetectedEvent) -> None:
+        self._add_log(
+            f"[bold cyan]🗣️ KEYWORD MATCH:[/] \"[bold white]{event.keyword}[/]\" [dim](Confidence: {int(event.confidence * 100)}%)[/]"
         )
 
     def _on_launch_triggered(self, event: LaunchTriggeredEvent) -> None:
@@ -121,12 +130,9 @@ class TerminalHUD:
         return "".join(chars)
 
     def _get_app_summary(self) -> str:
-        running_count = 0
+        launched_count = sum(1 for app in self.config.apps if self.executor.is_launched_in_session(app.name))
         total_count = len(self.config.apps)
-        for app in self.config.apps:
-            if app.process_match and self.executor.is_process_running(app.process_match):
-                running_count += 1
-        return f"[bold green]{running_count} Running[/], [dim]{total_count - running_count} Ready[/]"
+        return f"[bold green]{launched_count} Active[/], [dim]{total_count - launched_count} Ready[/]"
 
     def _build_layout(self) -> Layout:
         height = max(18, self.console.size.height)
@@ -153,7 +159,7 @@ class TerminalHUD:
         header_text = Text()
         header_text.append("⚡ I.D.L.E. - INTELLIGENT DIGITAL LAUNCH ENGINE", style="bold cyan")
         header_text.append(" | ", style="dim")
-        header_text.append("Acoustic Workspace Orchestrator", style="italic gold1")
+        header_text.append("Acoustic & Voice Workspace Orchestrator", style="italic gold1")
         layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
 
         # Audio Signal Panel
@@ -162,15 +168,15 @@ class TerminalHUD:
         flash_active = (time.time() - self.last_impulse_flash) < 0.25
         flash_indicator = " [bold red blink]⚡ CLAP IMPULSE![/]" if flash_active else ""
 
-        is_voice = self.current_peak > 0.05 and getattr(self, "current_speech_ratio", 0.0) > 1.0
-        filter_status = "[bold yellow]🗣️ Voice Filtered[/]" if is_voice else "[green]Ready[/]"
+        is_voice = self.current_peak > 0.05 and self.current_speech_ratio > 1.0
+        filter_status = "[bold yellow]🗣️ Voice Listening[/]" if is_voice else "[green]Ready[/]"
 
         vu_text = Text.from_markup(
             f"  [bold cyan]Input Level :[/] [{vu_bar}]{flash_indicator}\n"
             f"  [dim]Peak Level  :[/] {self.current_peak:5.2f}  (Threshold: [bold red]{thresh:4.2f}[/])\n"
             f"  [dim]RMS Energy  :[/] {self.current_rms:5.3f}  (Noise: {self.detector.status.baseline_noise_rms:5.3f})\n"
             f"  [dim]Crest Ratio :[/] {self.current_crest:5.1f}  (Threshold: {self.detector.status.crest_threshold:4.1f})\n"
-            f"  [dim]Anti-Speech :[/] {filter_status} [dim](Ratio: {getattr(self, 'current_speech_ratio', 0.0):4.1f})[/]"
+            f"  [dim]Anti-Speech :[/] {filter_status} [dim](Ratio: {self.current_speech_ratio:4.1f})[/]"
         )
         layout["vu_panel"].update(Panel(vu_text, title="[bold green]Acoustic Signal & Anti-Voice[/]", border_style="green", padding=(0, 1)))
 
@@ -178,9 +184,9 @@ class TerminalHUD:
         state = self.detector.status.state
         state_displays = {
             EngineState.IDLE: ("[dim]IDLE (Paused)[/]", "dim"),
-            EngineState.LISTENING: ("[bold green]● LISTENING (Waiting for clap)[/]", "green"),
-            EngineState.CLAP_PENDING: ("[bold yellow blink]⚡ CLAP 1 REGISTERED (Clap again!)[/]", "yellow"),
-            EngineState.LAUNCHING: ("[bold cyan blink]🚀 LAUNCHING WORKSPACE PROTOCOL[/]", "cyan"),
+            EngineState.LISTENING: ("[bold green]● LISTENING[/]", "green"),
+            EngineState.CLAP_PENDING: ("[bold yellow blink]⚡ CLAP 1 (Clap again!)[/]", "yellow"),
+            EngineState.LAUNCHING: ("[bold cyan blink]🚀 LAUNCHING WORKSPACE[/]", "cyan"),
             EngineState.COOLDOWN: ("[bold magenta]⏳ COOLDOWN (Safety guard)[/]", "magenta"),
             EngineState.CALIBRATING: ("[bold blue]⚙ CALIBRATING (Measuring room)[/]", "blue"),
             EngineState.PAUSED: ("[dim yellow]⏸ PAUSED[/]", "yellow"),
@@ -188,12 +194,20 @@ class TerminalHUD:
         state_text, border_color = state_displays.get(state, (str(state.value), "white"))
         app_summary = self._get_app_summary()
 
+        mode_displays = {
+            TriggerMode.HYBRID: "[bold green]HYBRID (Clap & Voice)[/]",
+            TriggerMode.VOICE_ONLY: "[bold yellow]VOICE ONLY (Coffee Shop)[/]",
+            TriggerMode.CLAP_ONLY: "[bold cyan]CLAP ONLY[/]",
+        }
+        mode_text = mode_displays.get(self.detector.status.trigger_mode, str(self.detector.status.trigger_mode.value))
+        keywords_preview = ", ".join([f'"{kw}"' for kw in self.config.keywords.keywords[:2]])
+
         status_text = Text.from_markup(
             f"  [bold]State      :[/] {state_text}\n"
-            f"  [bold]Pattern    :[/] [bold cyan]{self.config.audio.pattern.value}[/]\n"
-            f"  [bold]Clap Count :[/] [bold yellow]{self.detector.status.clap_count_session}[/] claps\n"
-            f"  [bold]Apps Status:[/] {app_summary}\n"
-            f"  [bold]Mic Device :[/] {self.detector.status.input_device_name[:24]}"
+            f"  [bold]Mode       :[/] {mode_text}\n"
+            f"  [bold]Keywords   :[/] [italic cyan]{keywords_preview}[/]\n"
+            f"  [bold]Triggers   :[/] [bold yellow]{self.detector.status.clap_count_session}[/] claps, [bold cyan]{self.detector.status.voice_trigger_count}[/] voice\n"
+            f"  [bold]Apps Status:[/] {app_summary}"
         )
         layout["status_panel"].update(Panel(status_text, title="[bold cyan]Live System Status[/]", border_style=border_color, padding=(0, 1)))
 
@@ -202,7 +216,7 @@ class TerminalHUD:
         total_logs = len(self.log_messages)
 
         if total_logs == 0:
-            log_display = "[dim]Awaiting acoustic impulses... (Clap your hands to test)[/]"
+            log_display = "[dim]Awaiting impulses or keywords... (Clap or say \"wake up\" / \"les gro\")[/]"
             scroll_status = "[dim]• Live[/]"
         else:
             max_offset = max(0, total_logs - available_log_lines)
@@ -229,10 +243,11 @@ class TerminalHUD:
 
         # Pinned Bottom Controls Bar
         controls_markup = (
-            "[bold cyan][T][/] Test Launch  |  "
-            "[bold cyan][C][/] Calibrate  |  "
+            "[bold cyan][T][/] Test  |  "
+            "[bold cyan][C][/] Calib  |  "
+            "[bold cyan][M][/] Mode  |  "
             "[bold cyan][P][/] Pattern  |  "
-            "[bold cyan][R][/] Reset Apps  |  "
+            "[bold cyan][R][/] Reset  |  "
             "[bold cyan][+][/]/[bold cyan][-][/] Sens  |  "
             "[bold cyan][↑][/]/[bold cyan][↓][/] Scroll  |  "
             "[bold cyan][Q][/] Quit"
@@ -268,6 +283,18 @@ class TerminalHUD:
                 self.event_bus.publish(
                     LaunchTriggeredEvent(trigger_source="KEYBOARD_TEST", timestamp=time.time())
                 )
+            elif ch in (b"m", b"M"):
+                current_mode = self.detector.status.trigger_mode
+                mode_cycle = {
+                    TriggerMode.HYBRID: TriggerMode.VOICE_ONLY,
+                    TriggerMode.VOICE_ONLY: TriggerMode.CLAP_ONLY,
+                    TriggerMode.CLAP_ONLY: TriggerMode.HYBRID,
+                }
+                new_mode = mode_cycle[current_mode]
+                self.detector.set_trigger_mode(new_mode)
+                self.config.keywords.trigger_mode = new_mode
+                self._add_log(f"Trigger Mode switched to [bold yellow]{new_mode.value}[/]")
+                self.config.save_to_file()
             elif ch in (b"r", b"R"):
                 self.executor.reset_session()
                 self._add_log("[bold green]App session guard reset. All apps re-armed for next trigger.[/]")
@@ -303,8 +330,13 @@ class TerminalHUD:
 
     def run(self) -> None:
         self.detector.start()
-        self._add_log("[bold green]I.D.L.E. Engine Online & Listening for Acoustic Impulses[/]")
-        self._add_log(f"Active Pattern: [bold cyan]{self.config.audio.pattern.value}[/] | Microphone: {self.detector.status.input_device_name}")
+        self._add_log("[bold green]I.D.L.E. Engine Online & Listening[/]")
+        self._add_log(
+            f"Mode: [bold yellow]{self.detector.status.trigger_mode.value}[/] | Pattern: [bold cyan]{self.config.audio.pattern.value}[/] | Mic: {self.detector.status.input_device_name}"
+        )
+        self._add_log(
+            f"Voice Keywords Active: {', '.join([f'\"{kw}\"' for kw in self.config.keywords.keywords])}"
+        )
 
         with Live(self._build_layout(), refresh_per_second=20, console=self.console, screen=True) as live:
             while self.running:

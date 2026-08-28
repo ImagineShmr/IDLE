@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import yaml
-from idle_engine.core.state import AppType, ClapPattern
+from idle_engine.core.state import AppType, ClapPattern, TriggerMode
 
 
 @dataclass
@@ -19,6 +19,16 @@ class AppTargetConfig:
     delay_ms: int = 250
     process_match: Optional[str] = None
     working_directory: Optional[str] = None
+
+
+@dataclass
+class VoiceKeywordConfig:
+    enabled: bool = True
+    trigger_mode: TriggerMode = TriggerMode.HYBRID
+    keywords: List[str] = field(
+        default_factory=lambda: ["wake up", "les gro", "lets go", "let's go"]
+    )
+    min_confidence: float = 0.50
 
 
 @dataclass
@@ -52,6 +62,7 @@ class VoiceConfig:
 @dataclass
 class IdleConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
+    keywords: VoiceKeywordConfig = field(default_factory=VoiceKeywordConfig)
     voice: VoiceConfig = field(default_factory=VoiceConfig)
     apps: List[AppTargetConfig] = field(default_factory=list)
 
@@ -88,16 +99,12 @@ class IdleConfig:
         edge_path = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft", "Edge", "Application", "msedge.exe")
 
         browser_app_runner = None
-        browser_proc = None
         if os.path.exists(chrome_path):
             browser_app_runner = chrome_path
-            browser_proc = "chrome.exe"
         elif os.path.exists(edge_path):
             browser_app_runner = edge_path
-            browser_proc = "msedge.exe"
         elif os.path.exists(firefox_path):
             browser_app_runner = firefox_path
-            browser_proc = "firefox.exe"
 
         apps = [
             AppTargetConfig(
@@ -196,6 +203,11 @@ class IdleConfig:
             audio_data["pattern"] = ClapPattern(audio_data["pattern"])
         audio_cfg = AudioConfig(**audio_data)
 
+        keywords_data = data.get("keywords", {})
+        if "trigger_mode" in keywords_data and isinstance(keywords_data["trigger_mode"], str):
+            keywords_data["trigger_mode"] = TriggerMode(keywords_data["trigger_mode"])
+        keywords_cfg = VoiceKeywordConfig(**keywords_data)
+
         voice_data = data.get("voice", {})
         voice_cfg = VoiceConfig(**voice_data)
 
@@ -209,12 +221,18 @@ class IdleConfig:
         if not apps_list:
             apps_list = cls.build_default_apps()
 
-        return cls(audio=audio_cfg, voice=voice_cfg, apps=apps_list)
+        return cls(
+            audio=audio_cfg,
+            keywords=keywords_cfg,
+            voice=voice_cfg,
+            apps=apps_list,
+        )
 
     def save_to_file(self, path: Optional[Path] = None) -> None:
         config_path = path or self.get_default_config_path()
         raw_dict = asdict(self)
         raw_dict["audio"]["pattern"] = self.audio.pattern.value
+        raw_dict["keywords"]["trigger_mode"] = self.keywords.trigger_mode.value
         for app in raw_dict["apps"]:
             app["app_type"] = app["app_type"].value
 
