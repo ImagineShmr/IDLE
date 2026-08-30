@@ -39,6 +39,7 @@ apps:
   delay_ms: 200
   process_match: null
   working_directory: C:\ProjectDevelopment\IDLE
+  maximize: true
 - name: Zed
   target: C:\Users\shahm\AppData\Local\Programs\Zed\bin\Zed.exe
   app_type: EXECUTABLE
@@ -48,26 +49,33 @@ apps:
   delay_ms: 200
   process_match: null
   working_directory: C:\ProjectDevelopment\IDLE
+  maximize: true
 - name: Firefox
   target: C:\Program Files\Mozilla Firefox\firefox.exe
   app_type: EXECUTABLE
-  args: []
+  args:
+  - -maximized
   enabled: true
   delay_ms: 300
   process_match: null
+  maximize: true
 - name: YT Music
   target: C:\Program Files\Google\Chrome\Application\chrome.exe
   app_type: EXECUTABLE
   args:
   - --app=https://music.youtube.com
+  - --start-maximized
   enabled: true
   delay_ms: 300
   process_match: null
+  maximize: true
 - name: Google Keep
   target: C:\Program Files\Google\Chrome\Application\chrome.exe
   app_type: EXECUTABLE
   args:
   - --app=https://keep.google.com
+  - --start-maximized
   enabled: true
   delay_ms: 300
   process_match: null
+  maximize: true

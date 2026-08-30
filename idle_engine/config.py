@@ -19,6 +19,7 @@ class AppTargetConfig:
     delay_ms: int = 250
     process_match: Optional[str] = None
     working_directory: Optional[str] = None
+    maximize: bool = True
 
 
 @dataclass
@@ -116,6 +117,7 @@ class IdleConfig:
                 delay_ms=200,
                 process_match=None,
                 working_directory=cwd,
+                maximize=True,
             ),
             AppTargetConfig(
                 name="Zed",
@@ -126,15 +128,17 @@ class IdleConfig:
                 delay_ms=200,
                 process_match=None,
                 working_directory=cwd,
+                maximize=True,
             ),
             AppTargetConfig(
                 name="Firefox",
                 target=firefox_path,
                 app_type=AppType.EXECUTABLE,
-                args=[],
+                args=["-maximized"],
                 enabled=True,
                 delay_ms=300,
                 process_match=None,
+                maximize=True,
             ),
         ]
 
@@ -144,10 +148,11 @@ class IdleConfig:
                     name="YT Music",
                     target=browser_app_runner,
                     app_type=AppType.EXECUTABLE,
-                    args=["--app=https://music.youtube.com"],
+                    args=["--app=https://music.youtube.com", "--start-maximized"],
                     enabled=True,
                     delay_ms=300,
                     process_match=None,
+                    maximize=True,
                 )
             )
             apps.append(
@@ -155,10 +160,11 @@ class IdleConfig:
                     name="Google Keep",
                     target=browser_app_runner,
                     app_type=AppType.EXECUTABLE,
-                    args=["--app=https://keep.google.com"],
+                    args=["--app=https://keep.google.com", "--start-maximized"],
                     enabled=True,
                     delay_ms=300,
                     process_match=None,
+                    maximize=True,
                 )
             )
         else:
@@ -171,6 +177,7 @@ class IdleConfig:
                     enabled=True,
                     delay_ms=300,
                     process_match=None,
+                    maximize=True,
                 )
             )
             apps.append(
@@ -182,6 +189,7 @@ class IdleConfig:
                     enabled=True,
                     delay_ms=300,
                     process_match=None,
+                    maximize=True,
                 )
             )
 

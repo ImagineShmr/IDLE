@@ -22,3 +22,5 @@ def test_config_defaults_and_serialization(tmp_path: Path):
     assert "Antigravity" in app_names
     assert "Zed" in app_names
     assert "Firefox" in app_names
+    for app in loaded.apps:
+        assert app.maximize is True
