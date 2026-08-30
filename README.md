@@ -2,7 +2,7 @@
 
 > *"Wake up, daddy's home."* &mdash; Tony Stark Protocol
 
-I.D.L.E. is an acoustic impulse and clap-detection workspace orchestrator for Windows. It listens for claps on your microphone, synthesizes an Arc Reactor sound effect alongside the voice feedback, and automatically launches your configured workspace applications.
+I.D.L.E. is an acoustic impulse and clap-detection workspace orchestrator for Windows. It listens for claps on your microphone and keywords, and automatically launches your configured workspace applications.
 
 ## Target Applications
 

@@ -4,6 +4,8 @@ import msvcrt
 import os
 import sys
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional
 import numpy as np
 from rich.align import Align
@@ -16,7 +18,7 @@ from rich.text import Text
 
 from idle_engine.audio.detector import AudioDetector
 from idle_engine.audio.voice import VoiceEngine
-from idle_engine.config import IdleConfig
+from idle_engine.config import AppTargetConfig, IdleConfig
 from idle_engine.core.events import (
     AudioFrameEvent,
     ClapDetectedEvent,
@@ -26,9 +28,26 @@ from idle_engine.core.events import (
     StateChangedEvent,
     VoiceKeywordDetectedEvent,
 )
-from idle_engine.core.state import ClapPattern, EngineState, TriggerMode
+from idle_engine.core.state import AppType, ClapPattern, EngineState, TriggerMode
 from idle_engine.launcher.discovery import AppScanner, DiscoveredApp
 from idle_engine.launcher.executor import LaunchExecutor
+
+
+@dataclass
+class SelectableAppItem:
+    name: str
+    target: str
+    category: str
+    app_type: AppType = AppType.EXECUTABLE
+    args: List[str] = None
+    is_configured: bool = False
+    is_enabled: bool = False
+    process_match: Optional[str] = None
+    maximize: bool = True
+
+    def __post_init__(self):
+        if self.args is None:
+            self.args = []
 
 
 class TerminalHUD:
@@ -47,7 +66,7 @@ class TerminalHUD:
         self.event_bus = event_bus
         self.console = Console()
         self.running = True
-        self.view_mode: str = "DASHBOARD"  # "DASHBOARD" or "APPS" or "SCAN"
+        self.view_mode: str = "DASHBOARD"  # "DASHBOARD" or "APPS"
 
         self.current_peak = 0.0
         self.current_filt_peak = 0.0
@@ -59,7 +78,12 @@ class TerminalHUD:
 
         self.log_messages: List[str] = []
         self.scroll_offset: int = 0
-        self.discovered_apps: List[DiscoveredApp] = []
+
+        # Application Selector State
+        self.scanner = AppScanner()
+        self.catalog_items: List[SelectableAppItem] = []
+        self.app_cursor_index: int = 0
+        self.app_category_filter: str = "ALL"
         self.app_feedback_msg: str = ""
 
         self.event_bus.subscribe(AudioFrameEvent, self._on_audio_frame)
@@ -68,6 +92,120 @@ class TerminalHUD:
         self.event_bus.subscribe(LaunchTriggeredEvent, self._on_launch_triggered)
         self.event_bus.subscribe(StateChangedEvent, self._on_state_changed)
         self.event_bus.subscribe(LaunchProgressEvent, self._on_launch_progress)
+
+    def _refresh_app_catalog(self) -> None:
+        scanned = self.scanner.scan_installed_apps()
+        catalog: List[SelectableAppItem] = []
+        seen_targets = set()
+
+        # 1. Configured apps in workspace first
+        for app in self.config.apps:
+            t_key = app.target.lower()
+            seen_targets.add(t_key)
+
+            cat = "Configured"
+            for s in scanned:
+                if s.target.lower() == t_key or s.name.lower() == app.name.lower():
+                    cat = s.category
+                    break
+            if app.app_type == AppType.URL or any("--app=" in arg for arg in app.args):
+                if cat == "Configured":
+                    cat = "Web Browser"
+
+            catalog.append(
+                SelectableAppItem(
+                    name=app.name,
+                    target=app.target,
+                    category=cat,
+                    app_type=app.app_type,
+                    args=app.args,
+                    is_configured=True,
+                    is_enabled=app.enabled,
+                    process_match=app.process_match,
+                    maximize=app.maximize,
+                )
+            )
+
+        # 2. Add all remaining installed PC apps
+        for s in scanned:
+            t_key = s.target.lower()
+            if t_key not in seen_targets and not any(c.name.lower() == s.name.lower() for c in catalog):
+                seen_targets.add(t_key)
+                catalog.append(
+                    SelectableAppItem(
+                        name=s.name,
+                        target=s.target,
+                        category=s.category,
+                        app_type=s.app_type,
+                        args=s.args,
+                        is_configured=False,
+                        is_enabled=False,
+                        process_match=Path(s.target).name if s.target.endswith(".exe") else None,
+                        maximize=True,
+                    )
+                )
+
+        self.catalog_items = catalog
+
+    def _get_filtered_catalog(self) -> List[SelectableAppItem]:
+        if self.app_category_filter == "ALL":
+            return self.catalog_items
+        if self.app_category_filter == "ACTIVE ONLY":
+            return [a for a in self.catalog_items if a.is_enabled]
+        return [a for a in self.catalog_items if a.category.upper() == self.app_category_filter.upper()]
+
+    def _toggle_app_selection(self) -> None:
+        filtered = self._get_filtered_catalog()
+        if not filtered or self.app_cursor_index >= len(filtered):
+            return
+
+        item = filtered[self.app_cursor_index]
+
+        # Check if already in config.apps
+        existing_cfg_app = None
+        for app in self.config.apps:
+            if app.name.lower() == item.name.lower() or app.target.lower() == item.target.lower():
+                existing_cfg_app = app
+                break
+
+        if existing_cfg_app:
+            # Toggle state
+            existing_cfg_app.enabled = not existing_cfg_app.enabled
+            item.is_enabled = existing_cfg_app.enabled
+            item.is_configured = True
+            state_str = "ENABLED" if existing_cfg_app.enabled else "DISABLED"
+            self.app_feedback_msg = f"Toggled \"{existing_cfg_app.name}\" -> {state_str}"
+            self._add_log(f"[bold yellow]Workspace app \"{existing_cfg_app.name}\" is now {state_str}[/]")
+        else:
+            # Add new app to config
+            new_app = AppTargetConfig(
+                name=item.name,
+                target=item.target,
+                app_type=item.app_type,
+                args=item.args,
+                enabled=True,
+                delay_ms=250,
+                process_match=item.process_match or (Path(item.target).name if item.target.endswith(".exe") else None),
+                working_directory=str(Path(item.target).parent),
+                maximize=item.maximize,
+            )
+            self.config.apps.append(new_app)
+            item.is_enabled = True
+            item.is_configured = True
+            self.app_feedback_msg = f"Added \"{item.name}\" to workspace (ENABLED)!"
+            self._add_log(f"[bold green]Added \"{item.name}\" to workspace apps[/]")
+
+        self.config.save_to_file()
+        self.executor.apps = self.config.apps
+
+    def _cycle_category_filter(self) -> None:
+        filters = ["ALL", "ACTIVE ONLY", "DEVELOPER / IDE", "WEB BROWSER", "COMMUNICATION", "PRODUCTIVITY & OFFICE", "DESIGN & MEDIA", "APPLICATION"]
+        try:
+            curr_idx = filters.index(self.app_category_filter)
+            self.app_category_filter = filters[(curr_idx + 1) % len(filters)]
+        except ValueError:
+            self.app_category_filter = "ALL"
+        self.app_cursor_index = 0
 
     def _on_audio_frame(self, event: AudioFrameEvent) -> None:
         self.current_peak = event.metrics.peak
@@ -145,6 +283,9 @@ class TerminalHUD:
         return f"[bold green]{active_count} Running[/], [dim]{total_count - active_count} Inactive[/]"
 
     def _build_apps_layout(self) -> Layout:
+        height = max(18, self.console.size.height)
+        table_rows = max(6, height - 8)
+
         layout = Layout()
         layout.split_column(
             Layout(name="header", size=3),
@@ -154,37 +295,61 @@ class TerminalHUD:
 
         # Header
         header_text = Text()
-        header_text.append("⚡ I.D.L.E. - APPLICATION MANAGER", style="bold cyan")
+        header_text.append("⚡ I.D.L.E. - APPLICATION SELECTOR", style="bold cyan")
         header_text.append(" | ", style="dim")
-        header_text.append("Toggle apps to launch with Claps & Keywords", style="italic gold1")
+        header_text.append(f"Filter: [{self.app_category_filter}]", style="bold yellow")
+        header_text.append(" | ", style="dim")
+        active_total = sum(1 for a in self.config.apps if a.enabled)
+        header_text.append(f"{active_total} Active in Workspace", style="bold green")
         layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
 
-        # App Table
-        table = Table(box=None, expand=True)
-        table.add_column("#", style="bold yellow", width=4, justify="center")
-        table.add_column("State", width=12, justify="center")
-        table.add_column("App Name", style="bold white", width=22)
-        table.add_column("Type", style="dim cyan", width=12)
-        table.add_column("Maximized", style="dim", width=10, justify="center")
-        table.add_column("Target Executable / URL", style="dim green")
+        # Filtered Apps & Scroll Window
+        filtered = self._get_filtered_catalog()
+        total_items = len(filtered)
 
-        for idx, app in enumerate(self.config.apps, start=1):
-            state_str = "[bold green][X] ENABLED[/]" if app.enabled else "[dim red][ ] DISABLED[/]"
-            max_str = "[cyan]YES[/]" if app.maximize else "[dim]NO[/]"
+        if total_items > 0:
+            self.app_cursor_index = max(0, min(self.app_cursor_index, total_items - 1))
+            # Calculate visible slice window around cursor
+            start_idx = max(0, min(self.app_cursor_index - (table_rows // 2), total_items - table_rows))
+            end_idx = min(total_items, start_idx + table_rows)
+            visible_items = filtered[start_idx:end_idx]
+        else:
+            visible_items = []
+            start_idx = 0
+            end_idx = 0
+
+        table = Table(box=None, expand=True)
+        table.add_column(" ", width=3, justify="center")
+        table.add_column("State", width=14, justify="center")
+        table.add_column("Application Name", style="bold white", width=26)
+        table.add_column("Category", style="cyan", width=22)
+        table.add_column("Executable / Target Path", style="dim green")
+
+        for rel_idx, app in enumerate(visible_items):
+            abs_idx = start_idx + rel_idx
+            is_cursor = (abs_idx == self.app_cursor_index)
+            cursor_symbol = "[bold yellow]►[/]" if is_cursor else " "
+
+            if app.is_enabled:
+                state_str = "[bold green][X] ENABLED[/]"
+            else:
+                state_str = "[dim][ ] (OFF)[/]"
+
+            name_style = "bold yellow" if is_cursor else ("bold white" if app.is_enabled else "white")
             table.add_row(
-                str(idx),
+                cursor_symbol,
                 state_str,
-                app.name,
-                app.app_type.value,
-                max_str,
+                f"[{name_style}]{app.name}[/]",
+                app.category,
                 app.target,
             )
 
-        feedback = f"\n[bold yellow]{self.app_feedback_msg}[/]" if self.app_feedback_msg else ""
+        pos_str = f"({self.app_cursor_index + 1}/{total_items})" if total_items > 0 else "(0 apps)"
+        feedback_str = f"  •  [bold yellow]{self.app_feedback_msg}[/]" if self.app_feedback_msg else ""
         layout["app_table"].update(
             Panel(
                 table,
-                title=f"[bold cyan]Configured Workspace Apps ({len(self.config.apps)})[/] {feedback}",
+                title=f"[bold cyan]Selectable Applications {pos_str}[/] [dim]Filter: {self.app_category_filter}[/]{feedback_str}",
                 border_style="cyan",
                 padding=(0, 1),
             )
@@ -192,8 +357,9 @@ class TerminalHUD:
 
         # Controls Bar
         controls_markup = (
-            "[bold yellow][1-9][/] Toggle App #  |  "
-            "[bold green][S][/] Scan PC Apps  |  "
+            "[bold cyan][↑][/]/[bold cyan][↓][/] Move Cursor  |  "
+            "[bold yellow][SPACE][/] Toggle Checkbox  |  "
+            "[bold green][TAB][/] Category Filter  |  "
             "[bold magenta][R][/] Reset Session  |  "
             "[bold cyan][ESC][/]/[bold cyan][A][/] Return to Dashboard  |  "
             "[bold red][Q][/] Quit"
@@ -338,38 +504,47 @@ class TerminalHUD:
         while msvcrt.kbhit():
             ch = msvcrt.getch()
 
-            # Handle keys when in APPS mode
+            # Handle keys in APPS mode
             if self.view_mode == "APPS":
-                if ch in (b"\x1b", b"a", b"A"):  # ESC or A to return
+                if ch in (b"\x00", b"\xe0"):
+                    ext = msvcrt.getch()
+                    filtered = self._get_filtered_catalog()
+                    max_idx = max(0, len(filtered) - 1)
+                    if ext == b"H":  # Up arrow
+                        self.app_cursor_index = max(0, self.app_cursor_index - 1)
+                    elif ext == b"P":  # Down arrow
+                        self.app_cursor_index = min(max_idx, self.app_cursor_index + 1)
+                    elif ext == b"I":  # Page Up
+                        self.app_cursor_index = max(0, self.app_cursor_index - 8)
+                    elif ext == b"Q":  # Page Down
+                        self.app_cursor_index = min(max_idx, self.app_cursor_index + 8)
+                    elif ext == b"G":  # Home
+                        self.app_cursor_index = 0
+                    elif ext == b"O":  # End
+                        self.app_cursor_index = max_idx
+                elif ch in (b"\x1b", b"a", b"A"):  # ESC or A to return
                     self.view_mode = "DASHBOARD"
                     self.app_feedback_msg = ""
                     self._add_log("[bold green]Returned to Live Telemetry Dashboard.[/]")
-                elif ch in (b"q", b"Q", b"\x03"):
-                    self.running = False
-                elif ch.isdigit() and ch != b"0":
-                    idx = int(ch.decode()) - 1
-                    if 0 <= idx < len(self.config.apps):
-                        app = self.config.apps[idx]
-                        app.enabled = not app.enabled
-                        self.config.save_to_file()
-                        self.executor.apps = self.config.apps
-                        state_str = "ENABLED" if app.enabled else "DISABLED"
-                        self.app_feedback_msg = f"Toggled [{idx + 1}] \"{app.name}\" -> {state_str}"
-                        self._add_log(f"[bold yellow]App [{idx + 1}] \"{app.name}\" is now {state_str}[/]")
+                elif ch in (b" ", b"\r"):  # Spacebar or Enter to toggle checkbox
+                    self._toggle_app_selection()
+                elif ch == b"\t":  # Tab to cycle category filter
+                    self._cycle_category_filter()
+                elif ch in (b"k", b"K", b"w", b"W"):
+                    self.app_cursor_index = max(0, self.app_cursor_index - 1)
+                elif ch in (b"j", b"J", b"s", b"S"):
+                    filtered = self._get_filtered_catalog()
+                    self.app_cursor_index = min(max(0, len(filtered) - 1), self.app_cursor_index + 1)
                 elif ch in (b"r", b"R"):
                     self.executor.reset_session()
                     self.app_feedback_msg = "App session guard reset."
                     self._add_log("[bold green]App session guard reset. All apps re-armed.[/]")
-                elif ch in (b"s", b"S"):
-                    scanner = AppScanner()
-                    apps = scanner.scan_installed_apps()
-                    self._add_log(f"[bold cyan]PC Scan complete: Found {len(apps)} curated apps. (Run 'idlex --scan-apps' in terminal to view full catalog)[/]")
-                    self.app_feedback_msg = f"Discovered {len(apps)} installed PC apps."
+                elif ch in (b"q", b"Q", b"\x03"):
+                    self.running = False
                 continue
 
             # Handle keys in DASHBOARD mode
             if ch in (b"\x00", b"\xe0"):
-                # Extended key sequence
                 ext = msvcrt.getch()
                 if ext == b"H":  # Up arrow
                     self.scroll_offset += 3
@@ -386,7 +561,9 @@ class TerminalHUD:
             elif ch in (b"q", b"Q", b"\x03"):
                 self.running = False
             elif ch in (b"a", b"A"):
+                self._refresh_app_catalog()
                 self.view_mode = "APPS"
+                self.app_cursor_index = 0
                 self.app_feedback_msg = ""
             elif ch in (b"t", b"T"):
                 self._add_log("[bold green]Manual Launch Triggered via Keyboard [T][/]")
