@@ -24,58 +24,9 @@ keywords:
   min_confidence: 0.5
 voice:
   enabled: false
-  phrase: ""
+  phrase: ''
   voice_index: 0
   speech_rate: 175
   volume: 1.0
   play_arc_reactor_sfx: false
-apps:
-- name: Antigravity
-  target: C:\Users\shahm\AppData\Local\Programs\Antigravity\Antigravity.exe
-  app_type: EXECUTABLE
-  args:
-  - C:\ProjectDevelopment\IDLE
-  enabled: true
-  delay_ms: 200
-  process_match: Antigravity.exe
-  working_directory: C:\ProjectDevelopment\IDLE
-  maximize: true
-- name: Zed
-  target: C:\Users\shahm\AppData\Local\Programs\Zed\bin\Zed.exe
-  app_type: EXECUTABLE
-  args:
-  - C:\ProjectDevelopment\IDLE
-  enabled: true
-  delay_ms: 200
-  process_match: Zed.exe
-  working_directory: C:\ProjectDevelopment\IDLE
-  maximize: true
-- name: Firefox
-  target: C:\Program Files\Mozilla Firefox\firefox.exe
-  app_type: EXECUTABLE
-  args:
-  - -maximized
-  enabled: true
-  delay_ms: 300
-  process_match: firefox.exe
-  maximize: true
-- name: YT Music
-  target: C:\Program Files\Google\Chrome\Application\chrome.exe
-  app_type: EXECUTABLE
-  args:
-  - --app=https://music.youtube.com
-  - --start-maximized
-  enabled: true
-  delay_ms: 300
-  process_match: null
-  maximize: true
-- name: Google Keep
-  target: C:\Program Files\Google\Chrome\Application\chrome.exe
-  app_type: EXECUTABLE
-  args:
-  - --app=https://keep.google.com
-  - --start-maximized
-  enabled: true
-  delay_ms: 300
-  process_match: null
-  maximize: true
+apps: []

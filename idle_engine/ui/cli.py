@@ -252,6 +252,7 @@ class TerminalHUD:
             "[bold cyan][T][/] Test  |  "
             "[bold cyan][C][/] Calib  |  "
             "[bold cyan][M][/] Mode  |  "
+            "[bold cyan][A][/] Apps  |  "
             "[bold cyan][P][/] Pattern  |  "
             "[bold cyan][R][/] Reset  |  "
             "[bold cyan][+][/]/[bold cyan][-][/] Sens  |  "
@@ -289,6 +290,15 @@ class TerminalHUD:
                 self.event_bus.publish(
                     LaunchTriggeredEvent(trigger_source="KEYBOARD_TEST", timestamp=time.time())
                 )
+            elif ch in (b"a", b"A"):
+                from idle_engine.launcher.app_manager import run_interactive_app_config
+                self.detector.stop()
+                try:
+                    run_interactive_app_config(self.config)
+                finally:
+                    self.executor.apps = self.config.apps
+                    self.detector.start()
+                    self._add_log("[bold green]Resumed HUD with updated workspace apps.[/]")
             elif ch in (b"m", b"M"):
                 current_mode = self.detector.status.trigger_mode
                 mode_cycle = {

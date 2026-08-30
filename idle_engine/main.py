@@ -12,6 +12,15 @@ from idle_engine.cli_installer import install_cli_tools, is_cli_installed, unins
 from idle_engine.config import IdleConfig
 from idle_engine.core.events import EventBus, LaunchTriggeredEvent
 from idle_engine.core.state import TriggerMode
+from idle_engine.launcher.app_manager import (
+    add_app_to_config,
+    print_configured_apps_table,
+    print_discovered_apps_table,
+    remove_app_from_config,
+    run_interactive_app_config,
+    toggle_app_state,
+)
+from idle_engine.launcher.discovery import AppScanner
 from idle_engine.launcher.executor import LaunchExecutor
 from idle_engine.launcher.registry import AppRegistry
 from idle_engine.ui.cli import TerminalHUD
@@ -81,7 +90,55 @@ def main() -> None:
     parser.add_argument("--uninstall-cli", action="store_true", help="Remove global terminal commands")
     parser.add_argument("--status", action="store_true", help="Check system status and configuration")
 
+    # App management arguments
+    parser.add_argument("--list-apps", action="store_true", help="List all configured workspace target apps")
+    parser.add_argument("--scan-apps", action="store_true", help="Scan and list all installed applications on PC")
+    parser.add_argument("--add-app", nargs="+", metavar=("NAME_OR_PATH", "TARGET_URL"), help="Add an app by name, path, or URL to workspace config")
+    parser.add_argument("--remove-app", type=str, metavar="NAME_OR_INDEX", help="Remove an app from workspace config")
+    parser.add_argument("--enable-app", type=str, metavar="NAME_OR_INDEX", help="Enable a configured app")
+    parser.add_argument("--disable-app", type=str, metavar="NAME_OR_INDEX", help="Disable a configured app")
+    parser.add_argument("--config-apps", action="store_true", help="Open interactive terminal workspace app manager")
+
     args = parser.parse_args()
+
+    config = IdleConfig.load_from_file()
+
+    # CLI App Management Commands
+    if args.list_apps:
+        print_configured_apps_table(config)
+        sys.exit(0)
+
+    if args.scan_apps:
+        scanner = AppScanner()
+        discovered = scanner.scan_installed_apps()
+        print_discovered_apps_table(discovered)
+        sys.exit(0)
+
+    if args.add_app:
+        query_or_name = args.add_app[0]
+        explicit_target = args.add_app[1] if len(args.add_app) > 1 else None
+        success, msg = add_app_to_config(config, query_or_name, target=explicit_target)
+        print(f"[{'OK' if success else 'FAIL'}] {msg}")
+        sys.exit(0 if success else 1)
+
+    if args.remove_app:
+        success, msg = remove_app_from_config(config, args.remove_app)
+        print(f"[{'OK' if success else 'FAIL'}] {msg}")
+        sys.exit(0 if success else 1)
+
+    if args.enable_app:
+        success, msg = toggle_app_state(config, args.enable_app, enable=True)
+        print(f"[{'OK' if success else 'FAIL'}] {msg}")
+        sys.exit(0 if success else 1)
+
+    if args.disable_app:
+        success, msg = toggle_app_state(config, args.disable_app, enable=False)
+        print(f"[{'OK' if success else 'FAIL'}] {msg}")
+        sys.exit(0 if success else 1)
+
+    if args.config_apps:
+        run_interactive_app_config(config)
+        sys.exit(0)
 
     if args.install_cli:
         success, actions = install_cli_tools()
@@ -129,6 +186,7 @@ def main() -> None:
         cli_state = "INSTALLED" if is_cli_installed() else "NOT INSTALLED"
         print(f"I.D.L.E. Autostart on Windows Boot: {autostart_state}")
         print(f"I.D.L.E. Terminal CLI Commands   : {cli_state}")
+        print(f"Configured Workspace Apps       : {len(config.apps)} ({sum(1 for a in config.apps if a.enabled)} active)")
         sys.exit(0)
 
     if args.list_devices:
@@ -142,7 +200,6 @@ def main() -> None:
         except Exception:
             pass
 
-    config = IdleConfig.load_from_file()
     if args.device is not None:
         config.audio.device_index = args.device
 
