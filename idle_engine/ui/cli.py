@@ -43,6 +43,8 @@ class SelectableAppItem:
     is_configured: bool = False
     is_enabled: bool = False
     process_match: Optional[str] = None
+    working_directory: Optional[str] = None
+    delay_ms: int = 250
     maximize: bool = True
 
     def __post_init__(self):
@@ -85,6 +87,7 @@ class TerminalHUD:
         self.app_cursor_index: int = 0
         self.app_category_filter: str = "ALL"
         self.app_feedback_msg: str = ""
+        self.has_unsaved_changes: bool = False
 
         self.event_bus.subscribe(AudioFrameEvent, self._on_audio_frame)
         self.event_bus.subscribe(ClapDetectedEvent, self._on_clap_detected)
@@ -98,7 +101,7 @@ class TerminalHUD:
         catalog: List[SelectableAppItem] = []
         seen_targets = set()
 
-        # 1. Configured apps in workspace first
+        # 1. Configured apps currently in workspace
         for app in self.config.apps:
             t_key = app.target.lower()
             seen_targets.add(t_key)
@@ -118,10 +121,12 @@ class TerminalHUD:
                     target=app.target,
                     category=cat,
                     app_type=app.app_type,
-                    args=app.args,
+                    args=list(app.args),
                     is_configured=True,
                     is_enabled=app.enabled,
                     process_match=app.process_match,
+                    working_directory=app.working_directory,
+                    delay_ms=app.delay_ms,
                     maximize=app.maximize,
                 )
             )
@@ -137,20 +142,23 @@ class TerminalHUD:
                         target=s.target,
                         category=s.category,
                         app_type=s.app_type,
-                        args=s.args,
+                        args=list(s.args),
                         is_configured=False,
                         is_enabled=False,
                         process_match=Path(s.target).name if s.target.endswith(".exe") else None,
+                        working_directory=s.working_dir or str(Path(s.target).parent),
+                        delay_ms=250,
                         maximize=True,
                     )
                 )
 
         self.catalog_items = catalog
+        self.has_unsaved_changes = False
 
     def _get_filtered_catalog(self) -> List[SelectableAppItem]:
         if self.app_category_filter == "ALL":
             return self.catalog_items
-        if self.app_category_filter == "ACTIVE ONLY":
+        if self.app_category_filter == "CHECKED ONLY":
             return [a for a in self.catalog_items if a.is_enabled]
         return [a for a in self.catalog_items if a.category.upper() == self.app_category_filter.upper()]
 
@@ -160,46 +168,60 @@ class TerminalHUD:
             return
 
         item = filtered[self.app_cursor_index]
+        item.is_enabled = not item.is_enabled
+        self.has_unsaved_changes = True
 
-        # Check if already in config.apps
-        existing_cfg_app = None
-        for app in self.config.apps:
-            if app.name.lower() == item.name.lower() or app.target.lower() == item.target.lower():
-                existing_cfg_app = app
-                break
+        state_badge = "[bold green]CHECKED[/]" if item.is_enabled else "[dim]UNCHECKED[/]"
+        self.app_feedback_msg = f"Staged: {item.name} -> {state_badge}  [bold yellow](Press ENTER to save)[/]"
 
-        if existing_cfg_app:
-            # Toggle state
-            existing_cfg_app.enabled = not existing_cfg_app.enabled
-            item.is_enabled = existing_cfg_app.enabled
-            item.is_configured = True
-            state_str = "ENABLED" if existing_cfg_app.enabled else "DISABLED"
-            self.app_feedback_msg = f"Toggled \"{existing_cfg_app.name}\" -> {state_str}"
-            self._add_log(f"[bold yellow]Workspace app \"{existing_cfg_app.name}\" is now {state_str}[/]")
-        else:
-            # Add new app to config
-            new_app = AppTargetConfig(
-                name=item.name,
-                target=item.target,
-                app_type=item.app_type,
-                args=item.args,
-                enabled=True,
-                delay_ms=250,
-                process_match=item.process_match or (Path(item.target).name if item.target.endswith(".exe") else None),
-                working_directory=str(Path(item.target).parent),
-                maximize=item.maximize,
+    def _save_app_selection(self) -> None:
+        # Rebuild config.apps with ONLY checked applications
+        active_items = [item for item in self.catalog_items if item.is_enabled]
+        new_apps: List[AppTargetConfig] = []
+
+        for item in active_items:
+            # Check if matching existing config
+            existing = next(
+                (a for a in self.config.apps if a.name.lower() == item.name.lower() or a.target.lower() == item.target.lower()),
+                None,
             )
-            self.config.apps.append(new_app)
-            item.is_enabled = True
-            item.is_configured = True
-            self.app_feedback_msg = f"Added \"{item.name}\" to workspace (ENABLED)!"
-            self._add_log(f"[bold green]Added \"{item.name}\" to workspace apps[/]")
+            if existing:
+                existing.enabled = True
+                new_apps.append(existing)
+            else:
+                new_apps.append(
+                    AppTargetConfig(
+                        name=item.name,
+                        target=item.target,
+                        app_type=item.app_type,
+                        args=list(item.args),
+                        enabled=True,
+                        delay_ms=item.delay_ms,
+                        process_match=item.process_match or (Path(item.target).name if item.target.endswith(".exe") else None),
+                        working_directory=item.working_directory or str(Path(item.target).parent),
+                        maximize=item.maximize,
+                    )
+                )
 
+        self.config.apps = new_apps
         self.config.save_to_file()
         self.executor.apps = self.config.apps
+        self.has_unsaved_changes = False
+
+        self.app_feedback_msg = f"[bold green]✓ Saved! {len(new_apps)} active apps written to idle_config.yaml[/]"
+        self._add_log(f"[bold green]Saved workspace configuration ({len(new_apps)} apps active) to idle_config.yaml[/]")
 
     def _cycle_category_filter(self) -> None:
-        filters = ["ALL", "ACTIVE ONLY", "DEVELOPER / IDE", "WEB BROWSER", "COMMUNICATION", "PRODUCTIVITY & OFFICE", "DESIGN & MEDIA", "APPLICATION"]
+        filters = [
+            "ALL",
+            "CHECKED ONLY",
+            "DEVELOPER / IDE",
+            "WEB BROWSER",
+            "COMMUNICATION",
+            "PRODUCTIVITY & OFFICE",
+            "DESIGN & MEDIA",
+            "APPLICATION",
+        ]
         try:
             curr_idx = filters.index(self.app_category_filter)
             self.app_category_filter = filters[(curr_idx + 1) % len(filters)]
@@ -283,8 +305,11 @@ class TerminalHUD:
         return f"[bold green]{active_count} Running[/], [dim]{total_count - active_count} Inactive[/]"
 
     def _build_apps_layout(self) -> Layout:
-        height = max(18, self.console.size.height)
-        table_rows = max(6, height - 8)
+        height = max(16, self.console.size.height)
+        width = max(60, self.console.size.width)
+        
+        # Header (3) + Controls (3) + Table padding (5)
+        max_visible_rows = max(4, height - 11)
 
         layout = Layout()
         layout.split_column(
@@ -299,31 +324,35 @@ class TerminalHUD:
         header_text.append(" | ", style="dim")
         header_text.append(f"Filter: [{self.app_category_filter}]", style="bold yellow")
         header_text.append(" | ", style="dim")
-        active_total = sum(1 for a in self.config.apps if a.enabled)
-        header_text.append(f"{active_total} Active in Workspace", style="bold green")
+        
+        staged_count = sum(1 for a in self.catalog_items if a.is_enabled)
+        if self.has_unsaved_changes:
+            header_text.append(f"{staged_count} Selected [bold red]*UNSAVED (Press ENTER to save)*[/]", style="bold yellow")
+        else:
+            header_text.append(f"{len(self.config.apps)} Active in Workspace [bold green](Saved)[/]", style="bold green")
+            
         layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
 
-        # Filtered Apps & Scroll Window
+        # Filtered Items & Strict Scrolling Window
         filtered = self._get_filtered_catalog()
         total_items = len(filtered)
 
         if total_items > 0:
             self.app_cursor_index = max(0, min(self.app_cursor_index, total_items - 1))
-            # Calculate visible slice window around cursor
-            start_idx = max(0, min(self.app_cursor_index - (table_rows // 2), total_items - table_rows))
-            end_idx = min(total_items, start_idx + table_rows)
+            start_idx = max(0, min(self.app_cursor_index - (max_visible_rows // 2), total_items - max_visible_rows))
+            end_idx = min(total_items, start_idx + max_visible_rows)
             visible_items = filtered[start_idx:end_idx]
         else:
             visible_items = []
             start_idx = 0
             end_idx = 0
 
-        table = Table(box=None, expand=True)
-        table.add_column(" ", width=3, justify="center")
-        table.add_column("State", width=14, justify="center")
-        table.add_column("Application Name", style="bold white", width=26)
-        table.add_column("Category", style="cyan", width=22)
-        table.add_column("Executable / Target Path", style="dim green")
+        table = Table(box=None, expand=True, pad_edge=False)
+        table.add_column(" ", width=2, justify="center", no_wrap=True)
+        table.add_column("State", width=12, justify="center", no_wrap=True)
+        table.add_column("Application Name", style="bold white", width=min(26, width // 4), no_wrap=True)
+        table.add_column("Category", style="cyan", width=min(22, width // 5), no_wrap=True)
+        table.add_column("Executable / Target Path", style="dim green", no_wrap=True)
 
         for rel_idx, app in enumerate(visible_items):
             abs_idx = start_idx + rel_idx
@@ -345,7 +374,7 @@ class TerminalHUD:
             )
 
         pos_str = f"({self.app_cursor_index + 1}/{total_items})" if total_items > 0 else "(0 apps)"
-        feedback_str = f"  •  [bold yellow]{self.app_feedback_msg}[/]" if self.app_feedback_msg else ""
+        feedback_str = f"  •  {self.app_feedback_msg}" if self.app_feedback_msg else ""
         layout["app_table"].update(
             Panel(
                 table,
@@ -357,9 +386,10 @@ class TerminalHUD:
 
         # Controls Bar
         controls_markup = (
-            "[bold cyan][↑][/]/[bold cyan][↓][/] Move Cursor  |  "
-            "[bold yellow][SPACE][/] Toggle Checkbox  |  "
-            "[bold green][TAB][/] Category Filter  |  "
+            "[bold cyan][↑][/]/[bold cyan][↓][/] Navigate  |  "
+            "[bold yellow][SPACE][/] Select/Unselect  |  "
+            "[bold green][ENTER][/] Save & Apply  |  "
+            "[bold yellow][TAB][/] Filter  |  "
             "[bold magenta][R][/] Reset Session  |  "
             "[bold cyan][ESC][/]/[bold cyan][A][/] Return to Dashboard  |  "
             "[bold red][Q][/] Quit"
@@ -526,8 +556,10 @@ class TerminalHUD:
                     self.view_mode = "DASHBOARD"
                     self.app_feedback_msg = ""
                     self._add_log("[bold green]Returned to Live Telemetry Dashboard.[/]")
-                elif ch in (b" ", b"\r"):  # Spacebar or Enter to toggle checkbox
+                elif ch == b" ":  # Spacebar to toggle selection checkmark
                     self._toggle_app_selection()
+                elif ch in (b"\r", b"\n"):  # ENTER to save and rewrite idle_config.yaml
+                    self._save_app_selection()
                 elif ch == b"\t":  # Tab to cycle category filter
                     self._cycle_category_filter()
                 elif ch in (b"k", b"K", b"w", b"W"):
