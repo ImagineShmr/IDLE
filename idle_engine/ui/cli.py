@@ -6,7 +6,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import numpy as np
 from rich.align import Align
 from rich.console import Console
@@ -31,6 +31,14 @@ from idle_engine.core.events import (
 from idle_engine.core.state import AppType, ClapPattern, EngineState, TriggerMode
 from idle_engine.launcher.discovery import AppScanner, DiscoveredApp
 from idle_engine.launcher.executor import LaunchExecutor
+
+
+def _truncate_text(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    return text[: max_len - 3] + "..."
 
 
 @dataclass
@@ -68,7 +76,7 @@ class TerminalHUD:
         self.event_bus = event_bus
         self.console = Console()
         self.running = True
-        self.view_mode: str = "DASHBOARD"  # "DASHBOARD" or "APPS"
+        self.view_mode: str = "DASHBOARD"  # "DASHBOARD", "APPS", "CONFIRM_CHANGES"
 
         self.current_peak = 0.0
         self.current_filt_peak = 0.0
@@ -88,6 +96,7 @@ class TerminalHUD:
         self.app_category_filter: str = "ALL"
         self.app_feedback_msg: str = ""
         self.has_unsaved_changes: bool = False
+        self.staged_diff: Tuple[List[str], List[str], int] = ([], [], 0)
 
         self.event_bus.subscribe(AudioFrameEvent, self._on_audio_frame)
         self.event_bus.subscribe(ClapDetectedEvent, self._on_clap_detected)
@@ -172,15 +181,29 @@ class TerminalHUD:
         self.has_unsaved_changes = True
 
         state_badge = "[bold green]CHECKED[/]" if item.is_enabled else "[dim]UNCHECKED[/]"
-        self.app_feedback_msg = f"Staged: {item.name} -> {state_badge}  [bold yellow](Press ENTER to save)[/]"
+        self.app_feedback_msg = f"Staged: {item.name} -> {state_badge}  [bold yellow](Press ENTER to confirm)[/]"
 
-    def _save_app_selection(self) -> None:
-        # Rebuild config.apps with ONLY checked applications
+    def _prepare_save_confirmation(self) -> None:
+        prev_enabled = {a.name for a in self.config.apps if a.enabled}
+        staged_enabled = {item.name for item in self.catalog_items if item.is_enabled}
+
+        added_names = sorted(list(staged_enabled - prev_enabled))
+        removed_names = sorted(list(prev_enabled - staged_enabled))
+
+        if not added_names and not removed_names:
+            self.view_mode = "DASHBOARD"
+            self.app_feedback_msg = ""
+            self._add_log("[dim]No workspace changes to apply. Returned to Dashboard.[/]")
+            return
+
+        self.staged_diff = (added_names, removed_names, len(staged_enabled))
+        self.view_mode = "CONFIRM_CHANGES"
+
+    def _confirm_and_save_selection(self) -> None:
         active_items = [item for item in self.catalog_items if item.is_enabled]
         new_apps: List[AppTargetConfig] = []
 
         for item in active_items:
-            # Check if matching existing config
             existing = next(
                 (a for a in self.config.apps if a.name.lower() == item.name.lower() or a.target.lower() == item.target.lower()),
                 None,
@@ -208,8 +231,16 @@ class TerminalHUD:
         self.executor.apps = self.config.apps
         self.has_unsaved_changes = False
 
-        self.app_feedback_msg = f"[bold green]✓ Saved! {len(new_apps)} active apps written to idle_config.yaml[/]"
-        self._add_log(f"[bold green]Saved workspace configuration ({len(new_apps)} apps active) to idle_config.yaml[/]")
+        added, removed, total = self.staged_diff
+        summary_parts = []
+        if added:
+            summary_parts.append(f"+Added: {', '.join(added)}")
+        if removed:
+            summary_parts.append(f"-Removed: {', '.join(removed)}")
+        diff_str = " | ".join(summary_parts) if summary_parts else "Updated"
+
+        self._add_log(f"[bold green]✓ Saved workspace ({total} apps active): {diff_str}[/]")
+        self.view_mode = "DASHBOARD"
 
     def _cycle_category_filter(self) -> None:
         filters = [
@@ -304,11 +335,62 @@ class TerminalHUD:
                 active_count += 1
         return f"[bold green]{active_count} Running[/], [dim]{total_count - active_count} Inactive[/]"
 
+    def _build_confirm_layout(self) -> Layout:
+        added, removed, total_active = self.staged_diff
+        layout = Layout()
+        layout.split_column(
+            Layout(name="header", size=3),
+            Layout(name="body", ratio=1),
+            Layout(name="controls", size=3),
+        )
+
+        header_text = Text.from_markup(
+            "[bold cyan]⚡ I.D.L.E. - CONFIRM WORKSPACE CHANGES[/]  |  [bold yellow]Review & Save to idle_config.yaml[/]"
+        )
+        layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
+
+        lines: List[str] = [
+            "\n[bold white]Review the applications to be updated in your workspace trigger:[/]\n"
+        ]
+
+        if added:
+            lines.append(f"[bold green]＋ ADD TO WORKSPACE ({len(added)}):[/]")
+            for name in added:
+                lines.append(f"   [bold green]•[/] [bold white]{name}[/]")
+            lines.append("")
+
+        if removed:
+            lines.append(f"[bold red]－ REMOVE FROM WORKSPACE ({len(removed)}):[/]")
+            for name in removed:
+                lines.append(f"   [bold red]•[/] [dim white]{name}[/]")
+            lines.append("")
+
+        lines.append(f"[bold cyan]Total Active Workspace Apps:[/] [bold green]{total_active} applications[/]\n")
+
+        content = Text.from_markup("\n".join(lines))
+        layout["body"].update(
+            Panel(
+                Align.center(content),
+                title="[bold yellow]Pending Workspace Changes[/]",
+                border_style="yellow",
+                padding=(1, 2),
+            )
+        )
+
+        controls_markup = (
+            "[bold green][ENTER][/] Confirm & Apply (Return to Dashboard)  |  "
+            "[bold red][ESC][/] Cancel / Keep Editing  |  "
+            "[bold red][Q][/] Quit"
+        )
+        layout["controls"].update(
+            Panel(Align.center(Text.from_markup(controls_markup)), border_style="dim white", padding=(0, 1))
+        )
+
+        return layout
+
     def _build_apps_layout(self) -> Layout:
         height = max(16, self.console.size.height)
-        width = max(60, self.console.size.width)
-        
-        # Header (3) + Controls (3) + Table padding (5)
+        width = max(70, self.console.size.width)
         max_visible_rows = max(4, height - 11)
 
         layout = Layout()
@@ -318,20 +400,19 @@ class TerminalHUD:
             Layout(name="controls", size=3),
         )
 
-        # Header
-        header_text = Text()
-        header_text.append("⚡ I.D.L.E. - APPLICATION SELECTOR", style="bold cyan")
-        header_text.append(" | ", style="dim")
-        header_text.append(f"Filter: [{self.app_category_filter}]", style="bold yellow")
-        header_text.append(" | ", style="dim")
-        
+        # Header with styling
         staged_count = sum(1 for a in self.catalog_items if a.is_enabled)
         if self.has_unsaved_changes:
-            header_text.append(f"{staged_count} Selected [bold red]*UNSAVED (Press ENTER to save)*[/]", style="bold yellow")
+            status_badge = f"[bold yellow]{staged_count} Selected [bold red]*UNSAVED (Press ENTER)*[/][/]"
         else:
-            header_text.append(f"{len(self.config.apps)} Active in Workspace [bold green](Saved)[/]", style="bold green")
-            
-        layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
+            status_badge = f"[bold green]{len(self.config.apps)} Active in Workspace (Saved)[/]"
+
+        header_markup = (
+            f"[bold cyan]⚡ I.D.L.E. - APPLICATION SELECTOR[/]  |  "
+            f"[bold yellow]Filter: [{self.app_category_filter}][/]  |  "
+            f"{status_badge}"
+        )
+        layout["header"].update(Panel(Align.center(Text.from_markup(header_markup)), border_style="cyan", padding=(0, 1)))
 
         # Filtered Items & Strict Scrolling Window
         filtered = self._get_filtered_catalog()
@@ -347,12 +428,18 @@ class TerminalHUD:
             start_idx = 0
             end_idx = 0
 
+        # Fixed column widths so table NEVER shifts when scrolling
+        col_state_w = 10
+        col_name_w = 24
+        col_cat_w = 20
+        col_path_w = max(18, width - 2 - col_state_w - col_name_w - col_cat_w - 10)
+
         table = Table(box=None, expand=True, pad_edge=False)
         table.add_column(" ", width=2, justify="center", no_wrap=True)
-        table.add_column("State", width=12, justify="center", no_wrap=True)
-        table.add_column("Application Name", style="bold white", width=min(26, width // 4), no_wrap=True)
-        table.add_column("Category", style="cyan", width=min(22, width // 5), no_wrap=True)
-        table.add_column("Executable / Target Path", style="dim green", no_wrap=True)
+        table.add_column("State", width=col_state_w, justify="center", no_wrap=True)
+        table.add_column("Application Name", style="bold white", width=col_name_w, no_wrap=True)
+        table.add_column("Category", style="cyan", width=col_cat_w, no_wrap=True)
+        table.add_column("Executable / Target Path", style="dim green", width=col_path_w, no_wrap=True)
 
         for rel_idx, app in enumerate(visible_items):
             abs_idx = start_idx + rel_idx
@@ -360,17 +447,21 @@ class TerminalHUD:
             cursor_symbol = "[bold yellow]►[/]" if is_cursor else " "
 
             if app.is_enabled:
-                state_str = "[bold green][X] ENABLED[/]"
+                state_str = "[bold green][X] ON [/]"
             else:
-                state_str = "[dim][ ] (OFF)[/]"
+                state_str = "[dim][ ] OFF[/]"
+
+            trunc_name = _truncate_text(app.name, col_name_w - 2)
+            trunc_cat = _truncate_text(app.category, col_cat_w - 2)
+            trunc_path = _truncate_text(app.target, col_path_w - 2)
 
             name_style = "bold yellow" if is_cursor else ("bold white" if app.is_enabled else "white")
             table.add_row(
                 cursor_symbol,
                 state_str,
-                f"[{name_style}]{app.name}[/]",
-                app.category,
-                app.target,
+                f"[{name_style}]{trunc_name}[/]",
+                trunc_cat,
+                trunc_path,
             )
 
         pos_str = f"({self.app_cursor_index + 1}/{total_items})" if total_items > 0 else "(0 apps)"
@@ -384,14 +475,13 @@ class TerminalHUD:
             )
         )
 
-        # Controls Bar
         controls_markup = (
             "[bold cyan][↑][/]/[bold cyan][↓][/] Navigate  |  "
             "[bold yellow][SPACE][/] Select/Unselect  |  "
-            "[bold green][ENTER][/] Save & Apply  |  "
+            "[bold green][ENTER][/] Confirm Changes  |  "
             "[bold yellow][TAB][/] Filter  |  "
             "[bold magenta][R][/] Reset Session  |  "
-            "[bold cyan][ESC][/]/[bold cyan][A][/] Return to Dashboard  |  "
+            "[bold cyan][ESC][/]/[bold cyan][A][/] Back  |  "
             "[bold red][Q][/] Quit"
         )
         layout["controls"].update(
@@ -507,7 +597,6 @@ class TerminalHUD:
             )
         )
 
-        # Pinned Bottom Controls Bar
         controls_markup = (
             "[bold cyan][T][/] Test  |  "
             "[bold cyan][C][/] Calib  |  "
@@ -526,6 +615,8 @@ class TerminalHUD:
         return layout
 
     def _build_layout(self) -> Layout:
+        if self.view_mode == "CONFIRM_CHANGES":
+            return self._build_confirm_layout()
         if self.view_mode == "APPS":
             return self._build_apps_layout()
         return self._build_dashboard_layout()
@@ -533,6 +624,17 @@ class TerminalHUD:
     def _handle_keys(self) -> None:
         while msvcrt.kbhit():
             ch = msvcrt.getch()
+
+            # Handle keys in CONFIRM_CHANGES mode
+            if self.view_mode == "CONFIRM_CHANGES":
+                if ch in (b"\r", b"\n"):  # ENTER to confirm & auto return to Dashboard
+                    self._confirm_and_save_selection()
+                elif ch in (b"\x1b", b"a", b"A"):  # ESC to cancel and go back to editing
+                    self.view_mode = "APPS"
+                    self.app_feedback_msg = "Changes not saved. Continue editing."
+                elif ch in (b"q", b"Q", b"\x03"):
+                    self.running = False
+                continue
 
             # Handle keys in APPS mode
             if self.view_mode == "APPS":
@@ -552,14 +654,14 @@ class TerminalHUD:
                         self.app_cursor_index = 0
                     elif ext == b"O":  # End
                         self.app_cursor_index = max_idx
-                elif ch in (b"\x1b", b"a", b"A"):  # ESC or A to return
+                elif ch in (b"\x1b", b"a", b"A"):  # ESC or A to return to Dashboard
                     self.view_mode = "DASHBOARD"
                     self.app_feedback_msg = ""
                     self._add_log("[bold green]Returned to Live Telemetry Dashboard.[/]")
                 elif ch == b" ":  # Spacebar to toggle selection checkmark
                     self._toggle_app_selection()
-                elif ch in (b"\r", b"\n"):  # ENTER to save and rewrite idle_config.yaml
-                    self._save_app_selection()
+                elif ch in (b"\r", b"\n"):  # ENTER to preview and confirm changes
+                    self._prepare_save_confirmation()
                 elif ch == b"\t":  # Tab to cycle category filter
                     self._cycle_category_filter()
                 elif ch in (b"k", b"K", b"w", b"W"):
