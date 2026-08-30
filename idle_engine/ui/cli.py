@@ -130,9 +130,15 @@ class TerminalHUD:
         return "".join(chars)
 
     def _get_app_summary(self) -> str:
-        launched_count = sum(1 for app in self.config.apps if self.executor.is_launched_in_session(app.name))
+        active_count = 0
         total_count = len(self.config.apps)
-        return f"[bold green]{launched_count} Active[/], [dim]{total_count - launched_count} Ready[/]"
+        for app in self.config.apps:
+            if app.process_match:
+                if self.executor.is_process_running(app.process_match):
+                    active_count += 1
+            elif self.executor.is_launched_in_session(app.name):
+                active_count += 1
+        return f"[bold green]{active_count} Running[/], [dim]{total_count - active_count} Inactive[/]"
 
     def _build_layout(self) -> Layout:
         height = max(18, self.console.size.height)

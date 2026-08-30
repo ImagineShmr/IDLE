@@ -37,7 +37,7 @@ apps:
   - C:\ProjectDevelopment\IDLE
   enabled: true
   delay_ms: 200
-  process_match: null
+  process_match: Antigravity.exe
   working_directory: C:\ProjectDevelopment\IDLE
   maximize: true
 - name: Zed
@@ -47,7 +47,7 @@ apps:
   - C:\ProjectDevelopment\IDLE
   enabled: true
   delay_ms: 200
-  process_match: null
+  process_match: Zed.exe
   working_directory: C:\ProjectDevelopment\IDLE
   maximize: true
 - name: Firefox
@@ -57,7 +57,7 @@ apps:
   - -maximized
   enabled: true
   delay_ms: 300
-  process_match: null
+  process_match: firefox.exe
   maximize: true
 - name: YT Music
   target: C:\Program Files\Google\Chrome\Application\chrome.exe

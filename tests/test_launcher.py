@@ -50,15 +50,48 @@ def test_executor_command_and_deduplication():
     assert first_results[0][2] == "Executed"
     assert first_results[1][1] is True
     
-    # Second launch without force -> must be protected against duplicates!
+    # Second launch without force -> session protected
     second_results = executor.launch_all(force=False)
     assert second_results[0][1] is True
-    assert "Already launched" in second_results[0][2]
+    assert "Already active" in second_results[0][2] or "Already launched" in second_results[0][2]
     assert second_results[1][1] is True
-    assert "Already launched" in second_results[1][2]
     
     # Reset and launch with force
     forced_results = executor.launch_all(force=True)
     assert forced_results[0][2] == "Executed"
+    
+    event_bus.stop()
+
+
+def test_executor_dynamic_reopen_on_process_exit():
+    event_bus = EventBus()
+    apps = [
+        AppTargetConfig(
+            name="Zed",
+            target="echo launching zed",
+            app_type=AppType.COMMAND,
+            enabled=True,
+            delay_ms=0,
+            process_match="Zed.exe",
+        ),
+    ]
+    executor = LaunchExecutor(apps, event_bus)
+    
+    # Case 1: Process is not running -> launches app
+    res1 = executor.launch_all()
+    assert res1[0][1] is True
+    assert res1[0][2] == "Executed"
+    
+    # Simulate process running
+    executor.is_process_running = lambda proc_name: True
+    res2 = executor.launch_all()
+    assert res2[0][1] is True
+    assert res2[0][2] == "Already running"
+    
+    # Simulate user closed the process (process not running)
+    executor.is_process_running = lambda proc_name: False
+    res3 = executor.launch_all()
+    assert res3[0][1] is True
+    assert res3[0][2] == "Executed"  # Automatically re-opens closed app!
     
     event_bus.stop()

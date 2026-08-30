@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 import webbrowser
-from typing import List, Optional, Set
+from typing import Any, List, Optional, Set
 import psutil
 
 from idle_engine.config import AppTargetConfig
@@ -92,12 +92,21 @@ class LaunchExecutor:
         if not app.enabled:
             return False, "Disabled"
 
-        if not force and app.name in self._launched_apps:
-            return True, "Already launched (session protected)"
+        # 1. Real-time process liveness check:
+        # If the app has a specific process_match (e.g. Zed.exe, Antigravity.exe, firefox.exe):
+        if app.process_match:
+            running = self.is_process_running(app.process_match)
+            if running:
+                if not force:
+                    self._launched_apps.add(app.name)
+                    return True, "Already running"
+            else:
+                # App was closed by user -> clear session record so it reopens!
+                self._launched_apps.discard(app.name)
 
-        if not force and app.process_match and self.is_process_running(app.process_match):
-            self._launched_apps.add(app.name)
-            return True, "Already running"
+        # 2. Session deduplication check (for browser PWAs like YouTube Music and Google Keep):
+        if not force and app.name in self._launched_apps:
+            return True, "Already active (session protected)"
 
         if app.app_type == AppType.URL:
             try:
