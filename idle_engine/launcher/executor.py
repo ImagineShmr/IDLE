@@ -126,35 +126,70 @@ class LaunchExecutor:
                 continue
         return False
 
-    def launch_app(self, app: AppTargetConfig, force: bool = False) -> tuple[bool, str]:
-        if not app.enabled:
-            return False, "Disabled"
+    def is_pwa_running(self, target_url: str) -> bool:
+        if not target_url:
+            return False
+        target_clean = target_url.lower().replace("https://", "").replace("http://", "").rstrip("/")
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                if name in ("chrome.exe", "msedge.exe", "brave.exe"):
+                    cmd = proc.info.get("cmdline") or []
+                    for arg in cmd:
+                        arg_str = str(arg).lower()
+                        if "--app=" in arg_str and target_clean in arg_str:
+                            return True
+                        if "--app-id=" in arg_str and target_clean in arg_str:
+                            return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return False
 
-        # 1. Real-time process liveness check:
+    def is_app_running(self, app: AppTargetConfig) -> bool:
+        if not app.enabled:
+            return False
+
+        # 1. Process matching for standalone executables (e.g. Antigravity.exe, Zed.exe, firefox.exe, Discord.exe)
         if app.process_match:
-            running = self.is_process_running(app.process_match)
-            if running:
-                if not force:
-                    self._launched_apps.add(app.name)
-                    self._save_session_apps()
-                    return True, "Already running"
-            else:
-                # App was closed by user -> clear session record so it reopens!
+            return self.is_process_running(app.process_match)
+
+        # 2. Browser PWA detection (for Chrome / Edge PWAs with --app=)
+        pwa_url = next((str(arg)[6:] for arg in app.args if str(arg).startswith("--app=")), None)
+        target_lower = app.target.lower()
+        if pwa_url:
+            if self.is_pwa_running(pwa_url):
+                return True
+            browser_proc = "chrome.exe" if "chrome.exe" in target_lower else ("msedge.exe" if "msedge.exe" in target_lower else None)
+            if browser_proc and not self.is_process_running(browser_proc):
                 self._launched_apps.discard(app.name)
                 self._save_session_apps()
+                return False
+            return self.is_launched_in_session(app.name)
 
-        # 2. For browser apps (target contains chrome or msedge):
-        # If the browser process itself is completely closed, auto-rearm them.
-        target_lower = app.target.lower()
-        if ("chrome.exe" in target_lower or "msedge.exe" in target_lower) and not app.process_match:
+        # 3. Generic Browser detection
+        if "chrome.exe" in target_lower or "msedge.exe" in target_lower:
             browser_proc = "chrome.exe" if "chrome.exe" in target_lower else "msedge.exe"
             if not self.is_process_running(browser_proc):
                 self._launched_apps.discard(app.name)
                 self._save_session_apps()
+                return False
+            return self.is_launched_in_session(app.name)
 
-        # 3. Session deduplication check:
-        if not force and app.name in self._launched_apps:
+        # 4. Session tracking fallback
+        return self.is_launched_in_session(app.name)
+
+    def launch_app(self, app: AppTargetConfig, force: bool = False) -> tuple[bool, str]:
+        if not app.enabled:
+            return False, "Disabled"
+
+        if not force and self.is_app_running(app):
+            self._launched_apps.add(app.name)
+            self._save_session_apps()
+            if app.process_match and self.is_process_running(app.process_match):
+                return True, "Already running"
             return True, "Already active (session protected)"
+
+        self._launched_apps.discard(app.name)
 
         if app.app_type == AppType.URL:
             try:
@@ -171,6 +206,7 @@ class LaunchExecutor:
 
             try:
                 args = list(app.args)
+                target_lower = app.target.lower()
 
                 # Add fullscreen/maximized flags if enabled
                 if app.maximize:

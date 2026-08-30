@@ -29,34 +29,34 @@ def test_app_manager_add_and_remove(tmp_path: Path):
     config.save_to_file(cfg_file)
 
     # Add custom app
-    success, msg = add_app_to_config(config, "CustomApp", target=r"C:\Windows\notepad.exe")
+    success, msg = add_app_to_config(config, "CustomApp", target=r"C:\Windows\notepad.exe", config_path=cfg_file)
     assert success is True
     assert len(config.apps) == 1
     assert config.apps[0].name == "CustomApp"
     assert config.apps[0].target == r"C:\Windows\notepad.exe"
 
     # Add URL app
-    success2, msg2 = add_app_to_config(config, "SpotifyWeb", target="https://open.spotify.com")
+    success2, msg2 = add_app_to_config(config, "SpotifyWeb", target="https://open.spotify.com", config_path=cfg_file)
     assert success2 is True
     assert len(config.apps) == 2
 
     # Toggle disable
-    success3, msg3 = toggle_app_state(config, "1", enable=False)
+    success3, msg3 = toggle_app_state(config, "1", enable=False, config_path=cfg_file)
     assert success3 is True
     assert config.apps[0].enabled is False
 
     # Toggle enable
-    success4, msg4 = toggle_app_state(config, "CustomApp", enable=True)
+    success4, msg4 = toggle_app_state(config, "CustomApp", enable=True, config_path=cfg_file)
     assert success4 is True
     assert config.apps[0].enabled is True
 
     # Remove app by index
-    success5, msg5 = remove_app_from_config(config, "2")
+    success5, msg5 = remove_app_from_config(config, "2", config_path=cfg_file)
     assert success5 is True
     assert len(config.apps) == 1
     assert config.apps[0].name == "CustomApp"
 
     # Remove app by name
-    success6, msg6 = remove_app_from_config(config, "CustomApp")
+    success6, msg6 = remove_app_from_config(config, "CustomApp", config_path=cfg_file)
     assert success6 is True
     assert len(config.apps) == 0

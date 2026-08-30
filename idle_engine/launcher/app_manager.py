@@ -73,6 +73,7 @@ def add_app_to_config(
     app_type: Optional[AppType] = None,
     delay_ms: int = 250,
     maximize: bool = True,
+    config_path: Optional[Path] = None,
 ) -> tuple[bool, str]:
     scanner = AppScanner()
 
@@ -110,7 +111,7 @@ def add_app_to_config(
             maximize=maximize,
         )
         config.apps.append(new_app)
-        config.save_to_file()
+        config.save_to_file(config_path)
         return True, f"Added \"{query_or_name}\" -> {app_target}"
 
     # Auto-discover by name query
@@ -137,11 +138,11 @@ def add_app_to_config(
             return False, f"Application \"{discovered.name}\" is already in your workspace config."
 
     config.apps.append(new_app)
-    config.save_to_file()
+    config.save_to_file(config_path)
     return True, f"Found and added \"{discovered.name}\" ({discovered.target})"
 
 
-def remove_app_from_config(config: IdleConfig, identifier: str) -> tuple[bool, str]:
+def remove_app_from_config(config: IdleConfig, identifier: str, config_path: Optional[Path] = None) -> tuple[bool, str]:
     if not config.apps:
         return False, "No applications currently configured."
 
@@ -150,7 +151,7 @@ def remove_app_from_config(config: IdleConfig, identifier: str) -> tuple[bool, s
         idx = int(identifier) - 1
         if 0 <= idx < len(config.apps):
             removed = config.apps.pop(idx)
-            config.save_to_file()
+            config.save_to_file(config_path)
             return True, f"Removed [{idx + 1}] \"{removed.name}\""
         return False, f"Index {identifier} out of range (1 to {len(config.apps)})."
 
@@ -159,13 +160,13 @@ def remove_app_from_config(config: IdleConfig, identifier: str) -> tuple[bool, s
     for idx, app in enumerate(config.apps):
         if app.name.lower() == target_lower or target_lower in app.name.lower():
             removed = config.apps.pop(idx)
-            config.save_to_file()
+            config.save_to_file(config_path)
             return True, f"Removed \"{removed.name}\""
 
     return False, f"No configured app matching \"{identifier}\"."
 
 
-def toggle_app_state(config: IdleConfig, identifier: str, enable: Optional[bool] = None) -> tuple[bool, str]:
+def toggle_app_state(config: IdleConfig, identifier: str, enable: Optional[bool] = None, config_path: Optional[Path] = None) -> tuple[bool, str]:
     target_app: Optional[AppTargetConfig] = None
 
     if identifier.isdigit():
@@ -189,7 +190,7 @@ def toggle_app_state(config: IdleConfig, identifier: str, enable: Optional[bool]
     else:
         target_app.enabled = enable
 
-    config.save_to_file()
+    config.save_to_file(config_path)
     state_str = "ENABLED" if target_app.enabled else "DISABLED"
     return True, f"App \"{target_app.name}\" is now {state_str}."
 

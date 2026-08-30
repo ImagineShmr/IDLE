@@ -118,7 +118,9 @@ class TerminalHUD:
             if name_key in seen_names:
                 continue
             seen_names.add(name_key)
-            seen_targets.add(t_key)
+            # Only track standalone binaries in seen_targets so PWAs don't block standard browsers (e.g. Google Chrome)
+            if not any(str(arg).startswith("--app=") for arg in app.args):
+                seen_targets.add(t_key)
 
             cat = "Configured"
             for s in scanned:
@@ -151,7 +153,7 @@ class TerminalHUD:
         for s in scanned:
             name_key = s.name.lower().strip()
             t_key = s.target.lower().strip()
-            if name_key not in seen_names and t_key not in seen_targets:
+            if name_key not in seen_names and (t_key not in seen_targets or name_key in ("google chrome", "microsoft edge", "firefox")):
                 seen_names.add(name_key)
                 seen_targets.add(t_key)
                 catalog.append(
@@ -345,10 +347,7 @@ class TerminalHUD:
         active_count = 0
         total_count = len(self.config.apps)
         for app in self.config.apps:
-            if app.process_match:
-                if self.executor.is_process_running(app.process_match):
-                    active_count += 1
-            elif self.executor.is_launched_in_session(app.name):
+            if self.executor.is_app_running(app):
                 active_count += 1
         return f"[bold green]{active_count} Running[/], [dim]{total_count - active_count} Inactive[/]"
 

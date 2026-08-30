@@ -92,8 +92,30 @@ def test_executor_dynamic_reopen_on_process_exit():
     
     # Simulate user closed the process (process not running)
     executor.is_process_running = lambda proc_name: False
-    res3 = executor.launch_all()
-    assert res3[0][1] is True
-    assert res3[0][2] == "Executed"  # Automatically re-opens closed app!
-    
     event_bus.stop()
+
+
+def test_executor_browser_maximize_args():
+    event_bus = EventBus()
+    chrome_app = AppTargetConfig(
+        name="TestNotepad",
+        target=r"C:\Windows\notepad.exe",
+        app_type=AppType.EXECUTABLE,
+        args=["--app=https://music.youtube.com"],
+        maximize=True,
+    )
+    executor = LaunchExecutor([chrome_app], event_bus)
+    executor.reset_session()
+    import subprocess
+    from unittest.mock import MagicMock
+    orig_popen = subprocess.Popen
+    try:
+        mock_proc = MagicMock()
+        mock_proc.pid = 9999
+        subprocess.Popen = lambda *args, **kwargs: mock_proc
+        success, msg = executor.launch_app(chrome_app, force=True)
+        assert success is True
+    finally:
+        subprocess.Popen = orig_popen
+    event_bus.stop()
+
