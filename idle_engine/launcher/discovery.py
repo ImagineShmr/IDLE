@@ -23,6 +23,30 @@ class DiscoveredApp:
             self.args = []
 
 
+def resolve_process_match(target: str, args: Optional[List[str]] = None) -> Optional[str]:
+    args = args or []
+    target_lower = target.lower()
+
+    # Squirrel updater launchers (e.g. Discord, Slack)
+    if target_lower.endswith("update.exe"):
+        for i, arg in enumerate(args):
+            if arg.lower() == "--processstart" and i + 1 < len(args):
+                cand = args[i + 1].strip()
+                if cand.lower().endswith(".exe"):
+                    return cand
+            elif arg.lower().endswith(".exe") and not arg.lower().endswith("update.exe"):
+                return Path(arg).name
+
+    if target_lower.endswith(".exe"):
+        target_name = Path(target).name
+        # Browser PWAs rely on session tracking rather than browser-wide process matching
+        if target_name.lower() in ("chrome.exe", "msedge.exe", "brave.exe"):
+            return None
+        return target_name
+
+    return None
+
+
 SYSTEM_EXCLUDE_PATHS = [
     "system32", "syswow64", "windows administrative tools", "administrative tools",
     "windows system", "windows accessories", "windows powershell", "ease of access",

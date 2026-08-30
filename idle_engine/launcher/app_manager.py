@@ -9,7 +9,7 @@ from rich.table import Table
 
 from idle_engine.config import AppTargetConfig, IdleConfig
 from idle_engine.core.state import AppType
-from idle_engine.launcher.discovery import AppScanner, DiscoveredApp
+from idle_engine.launcher.discovery import AppScanner, DiscoveredApp, resolve_process_match
 
 
 console = Console()
@@ -81,8 +81,6 @@ def add_app_to_config(
         is_url = target.startswith("http://") or target.startswith("https://")
         final_type = app_type or (AppType.URL if is_url else AppType.EXECUTABLE)
         final_args = args or []
-        proc_match = Path(target).name if not is_url and target.endswith(".exe") else None
-
         # Check if URL can be launched via Chrome / Edge PWA
         if is_url:
             prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
@@ -97,6 +95,8 @@ def add_app_to_config(
                 app_target = target
         else:
             app_target = target
+
+        proc_match = resolve_process_match(app_target, final_args)
 
         new_app = AppTargetConfig(
             name=query_or_name,
@@ -118,7 +118,7 @@ def add_app_to_config(
     if not discovered:
         return False, f"Could not find any installed application matching \"{query_or_name}\". Please specify full executable path."
 
-    proc_match = Path(discovered.target).name if discovered.target.endswith(".exe") else None
+    proc_match = resolve_process_match(discovered.target, args or discovered.args)
     new_app = AppTargetConfig(
         name=discovered.name,
         target=discovered.target,

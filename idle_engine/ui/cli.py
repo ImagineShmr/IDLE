@@ -29,7 +29,7 @@ from idle_engine.core.events import (
     VoiceKeywordDetectedEvent,
 )
 from idle_engine.core.state import AppType, ClapPattern, EngineState, TriggerMode
-from idle_engine.launcher.discovery import AppScanner
+from idle_engine.launcher.discovery import AppScanner, resolve_process_match
 from idle_engine.launcher.executor import LaunchExecutor
 
 
@@ -108,21 +108,28 @@ class TerminalHUD:
     def _refresh_app_catalog(self) -> None:
         scanned = self.scanner.scan_installed_apps()
         catalog: List[SelectableAppItem] = []
+        seen_names = set()
         seen_targets = set()
 
         # 1. Configured apps currently in workspace
         for app in self.config.apps:
-            t_key = app.target.lower()
+            name_key = app.name.lower().strip()
+            t_key = app.target.lower().strip()
+            if name_key in seen_names:
+                continue
+            seen_names.add(name_key)
             seen_targets.add(t_key)
 
             cat = "Configured"
             for s in scanned:
-                if s.target.lower() == t_key or s.name.lower() == app.name.lower():
+                if s.target.lower() == t_key or s.name.lower() == name_key:
                     cat = s.category
                     break
             if app.app_type == AppType.URL or any("--app=" in arg for arg in app.args):
                 if cat == "Configured":
                     cat = "Web Browser"
+
+            proc_match = resolve_process_match(app.target, app.args) or app.process_match
 
             catalog.append(
                 SelectableAppItem(
@@ -133,7 +140,7 @@ class TerminalHUD:
                     args=list(app.args),
                     is_configured=True,
                     is_enabled=app.enabled,
-                    process_match=app.process_match,
+                    process_match=proc_match,
                     working_directory=app.working_directory,
                     delay_ms=app.delay_ms,
                     maximize=app.maximize,
@@ -142,8 +149,10 @@ class TerminalHUD:
 
         # 2. Add all remaining installed PC apps
         for s in scanned:
-            t_key = s.target.lower()
-            if t_key not in seen_targets and not any(c.name.lower() == s.name.lower() for c in catalog):
+            name_key = s.name.lower().strip()
+            t_key = s.target.lower().strip()
+            if name_key not in seen_names and t_key not in seen_targets:
+                seen_names.add(name_key)
                 seen_targets.add(t_key)
                 catalog.append(
                     SelectableAppItem(
@@ -154,7 +163,7 @@ class TerminalHUD:
                         args=list(s.args),
                         is_configured=False,
                         is_enabled=False,
-                        process_match=Path(s.target).name if s.target.endswith(".exe") else None,
+                        process_match=resolve_process_match(s.target, s.args),
                         working_directory=s.working_dir or str(Path(s.target).parent),
                         delay_ms=250,
                         maximize=True,
@@ -202,14 +211,22 @@ class TerminalHUD:
     def _confirm_and_save_selection(self) -> None:
         active_items = [item for item in self.catalog_items if item.is_enabled]
         new_apps: List[AppTargetConfig] = []
+        saved_names = set()
 
         for item in active_items:
+            name_key = item.name.lower().strip()
+            if name_key in saved_names:
+                continue
+            saved_names.add(name_key)
+
             existing = next(
-                (a for a in self.config.apps if a.name.lower() == item.name.lower() or a.target.lower() == item.target.lower()),
+                (a for a in self.config.apps if a.name.lower().strip() == name_key),
                 None,
             )
+            proc_match = resolve_process_match(item.target, item.args) or item.process_match
             if existing:
                 existing.enabled = True
+                existing.process_match = proc_match
                 new_apps.append(existing)
             else:
                 new_apps.append(
@@ -220,7 +237,7 @@ class TerminalHUD:
                         args=list(item.args),
                         enabled=True,
                         delay_ms=item.delay_ms,
-                        process_match=item.process_match or (Path(item.target).name if item.target.endswith(".exe") else None),
+                        process_match=proc_match,
                         working_directory=item.working_directory or str(Path(item.target).parent),
                         maximize=item.maximize,
                     )

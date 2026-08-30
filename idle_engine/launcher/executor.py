@@ -103,15 +103,25 @@ class LaunchExecutor:
     def is_process_running(self, process_match: str) -> bool:
         if not process_match:
             return False
-        match_lower = process_match.lower()
-        for proc in psutil.process_iter(["name", "cmdline"]):
+        match_lower = process_match.lower().strip()
+        if not match_lower.endswith(".exe"):
+            match_lower += ".exe"
+
+        for proc in psutil.process_iter(["name", "exe", "cmdline"]):
             try:
-                name = proc.info.get("name") or ""
-                if match_lower in name.lower():
+                name = (proc.info.get("name") or "").lower()
+                if name == match_lower:
                     return True
+
+                exe = proc.info.get("exe") or ""
+                if exe and Path(exe).name.lower() == match_lower:
+                    return True
+
                 cmdline = proc.info.get("cmdline") or []
-                if any(match_lower in str(arg).lower() for arg in cmdline):
-                    return True
+                for arg in cmdline:
+                    arg_str = str(arg).lower().strip()
+                    if arg_str == match_lower or Path(arg_str).name.lower() == match_lower:
+                        return True
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
         return False
