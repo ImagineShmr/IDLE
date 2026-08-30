@@ -8,6 +8,7 @@ import sounddevice as sd
 from idle_engine.audio.detector import AudioDetector
 from idle_engine.audio.voice import VoiceEngine
 from idle_engine.autostart import disable_autostart, enable_autostart, is_autostart_enabled
+from idle_engine.cli_installer import install_cli_tools, is_cli_installed, uninstall_cli_tools
 from idle_engine.config import IdleConfig
 from idle_engine.core.events import EventBus, LaunchTriggeredEvent
 from idle_engine.core.state import TriggerMode
@@ -76,9 +77,36 @@ def main() -> None:
     parser.add_argument("--mode", choices=["HYBRID", "VOICE_ONLY", "CLAP_ONLY"], help="Set trigger mode")
     parser.add_argument("--autostart", action="store_true", help="Enable automatic startup with Windows")
     parser.add_argument("--remove-autostart", action="store_true", help="Disable automatic startup with Windows")
-    parser.add_argument("--status", action="store_true", help="Check system status and autostart configuration")
+    parser.add_argument("--install-cli", action="store_true", help="Register global terminal commands (idle, start-idle, idlex, idle-engine)")
+    parser.add_argument("--uninstall-cli", action="store_true", help="Remove global terminal commands")
+    parser.add_argument("--status", action="store_true", help="Check system status and configuration")
 
     args = parser.parse_args()
+
+    if args.install_cli:
+        success, actions = install_cli_tools()
+        if success:
+            print("[OK] I.D.L.E. CLI tools installed successfully!")
+            for act in actions:
+                print(f"  - {act}")
+            print("\nYou can now open any Terminal, PowerShell, or CMD window and type:")
+            print("  idle          -> Launch interactive Terminal HUD")
+            print("  start-idle    -> Launch interactive Terminal HUD")
+            print("  idlex         -> Quick launcher")
+            print("  idle-engine   -> Full CLI interface\n")
+        else:
+            print("[FAIL] Could not install CLI tools.")
+        sys.exit(0 if success else 1)
+
+    if args.uninstall_cli:
+        success, actions = uninstall_cli_tools()
+        if success:
+            print("[OK] I.D.L.E. CLI tools uninstalled.")
+            for act in actions:
+                print(f"  - {act}")
+        else:
+            print("[FAIL] Could not uninstall CLI tools.")
+        sys.exit(0 if success else 1)
 
     if args.autostart:
         success = enable_autostart()
@@ -98,12 +126,21 @@ def main() -> None:
 
     if args.status:
         autostart_state = "ENABLED" if is_autostart_enabled() else "DISABLED"
+        cli_state = "INSTALLED" if is_cli_installed() else "NOT INSTALLED"
         print(f"I.D.L.E. Autostart on Windows Boot: {autostart_state}")
+        print(f"I.D.L.E. Terminal CLI Commands   : {cli_state}")
         sys.exit(0)
 
     if args.list_devices:
         print_devices()
         sys.exit(0)
+
+    # Ensure CLI tools are installed in background
+    if not is_cli_installed():
+        try:
+            install_cli_tools()
+        except Exception:
+            pass
 
     config = IdleConfig.load_from_file()
     if args.device is not None:
