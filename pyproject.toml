@@ -3,16 +3,23 @@ name = "idle-engine"
 version = "1.0.0"
 description = "Intelligent Digital Launch Engine - Acoustic clap-triggered workspace orchestrator"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
-    "sounddevice>=0.5.0",
-    "numpy>=1.26.0",
+    "sounddevice>=0.4.0",
+    "numpy>=1.22.0",
     "soundfile>=0.12.0",
     "pyttsx3>=2.90",
     "rich>=13.0.0",
     "pyyaml>=6.0",
     "psutil>=5.9.0",
-    "pywin32>=306",
+    "pywin32>=306; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+    "ruff>=0.1.0",
 ]
 
 [project.scripts]
@@ -21,6 +28,9 @@ idle-engine = "idle_engine.main:main"
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["idle_engine*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

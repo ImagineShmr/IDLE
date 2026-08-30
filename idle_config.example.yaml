@@ -1,0 +1,84 @@
+audio:
+  device_index: null
+  sample_rate: 44100
+  chunk_size: 1024
+  low_cutoff_hz: 1200.0
+  high_cutoff_hz: 4800.0
+  peak_threshold: 0.18
+  crest_threshold: 3.0
+  energy_rise_threshold: 2.0
+  pattern: DOUBLE_CLAP
+  min_clap_interval_ms: 150
+  max_clap_interval_ms: 750
+  cooldown_ms: 2500
+  auto_calibrate: false
+  calibration_duration_sec: 1.5
+keywords:
+  enabled: true
+  trigger_mode: HYBRID
+  keywords:
+  - wake up
+  - les gro
+  - lets go
+  - let's go
+  min_confidence: 0.5
+voice:
+  enabled: false
+  phrase: ''
+  voice_index: 0
+  speech_rate: 175
+  volume: 1.0
+  play_arc_reactor_sfx: false
+apps:
+- name: Antigravity
+  target: C:\Users\<Username>\AppData\Local\Programs\Antigravity\Antigravity.exe
+  app_type: EXECUTABLE
+  args:
+  - C:\MyProject
+  enabled: true
+  delay_ms: 200
+  process_match: Antigravity.exe
+  working_directory: C:\MyProject
+  maximize: true
+- name: Zed
+  target: C:\Users\<Username>\AppData\Local\Programs\Zed\bin\Zed.exe
+  app_type: EXECUTABLE
+  args:
+  - C:\MyProject
+  enabled: true
+  delay_ms: 200
+  process_match: Zed.exe
+  working_directory: C:\MyProject
+  maximize: true
+- name: Firefox
+  target: C:\Program Files\Mozilla Firefox\firefox.exe
+  app_type: EXECUTABLE
+  args:
+  - -maximized
+  enabled: true
+  delay_ms: 300
+  process_match: firefox.exe
+  working_directory: null
+  maximize: true
+- name: YT Music
+  target: C:\Program Files\Google\Chrome\Application\chrome.exe
+  app_type: EXECUTABLE
+  args:
+  - --app=https://music.youtube.com
+  - --start-maximized
+  enabled: true
+  delay_ms: 300
+  process_match: null
+  working_directory: null
+  maximize: true
+- name: Google Keep
+  target: C:\Program Files\Google\Chrome\Application\chrome.exe
+  app_type: EXECUTABLE
+  args:
+  - --app=https://keep.google.com
+  - --start-maximized
+  enabled: true
+  delay_ms: 300
+  process_match: null
+  working_directory: null
+  maximize: true

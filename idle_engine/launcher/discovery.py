@@ -4,7 +4,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
-import winreg
 
 from idle_engine.core.state import AppType
 

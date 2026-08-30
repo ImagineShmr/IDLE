@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import List, Optional
 from rich.console import Console
-from rich.prompt import Confirm, Prompt
+from rich.prompt import Prompt
 from rich.table import Table
 
 from idle_engine.config import AppTargetConfig, IdleConfig

@@ -29,7 +29,7 @@ from idle_engine.core.events import (
     VoiceKeywordDetectedEvent,
 )
 from idle_engine.core.state import AppType, ClapPattern, EngineState, TriggerMode
-from idle_engine.launcher.discovery import AppScanner, DiscoveredApp
+from idle_engine.launcher.discovery import AppScanner
 from idle_engine.launcher.executor import LaunchExecutor
 
 
@@ -556,7 +556,8 @@ class TerminalHUD:
             TriggerMode.CLAP_ONLY: "[bold cyan]CLAP ONLY[/]",
         }
         mode_text = mode_displays.get(self.detector.status.trigger_mode, str(self.detector.status.trigger_mode.value))
-        keywords_preview = ", ".join([f'"{kw}"' for kw in self.config.keywords.keywords[:2]])
+        kw_previews = [f'"{kw}"' for kw in self.config.keywords.keywords[:2]]
+        keywords_preview = ", ".join(kw_previews)
 
         status_text = Text.from_markup(
             f"  [bold]State      :[/] {state_text}\n"
@@ -755,9 +756,8 @@ class TerminalHUD:
         self._add_log(
             f"Mode: [bold yellow]{self.detector.status.trigger_mode.value}[/] | Pattern: [bold cyan]{self.config.audio.pattern.value}[/] | Mic: {self.detector.status.input_device_name}"
         )
-        self._add_log(
-            f"Voice Keywords Active: {', '.join([f'\"{kw}\"' for kw in self.config.keywords.keywords])}"
-        )
+        all_kws = [f'"{kw}"' for kw in self.config.keywords.keywords]
+        self._add_log(f"Voice Keywords Active: {', '.join(all_kws)}")
 
         with Live(self._build_layout(), refresh_per_second=20, console=self.console, screen=True) as live:
             while self.running:

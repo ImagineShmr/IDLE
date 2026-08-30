@@ -33,7 +33,11 @@ class VoiceKeywordDetector:
             return
 
         self._running = True
-        keyword_array_str = "@(" + ", ".join([f'"{kw.replace("`", "``").replace("\"", "`\"")}"' for kw in self.keywords]) + ")"
+        escaped_kws = []
+        for kw in self.keywords:
+            escaped = kw.replace("`", "``").replace('"', '`"')
+            escaped_kws.append(f'"{escaped}"')
+        keyword_array_str = "@(" + ", ".join(escaped_kws) + ")"
 
         ps_script = (
             "Add-Type -AssemblyName System.Speech; "
@@ -44,13 +48,17 @@ class VoiceKeywordDetector:
             "$gb = New-Object System.Speech.Recognition.GrammarBuilder($choices); "
             "$grammar = New-Object System.Speech.Recognition.Grammar($gb); "
             "$engine.LoadGrammar($grammar); "
-            "$engine.SetInputToDefaultAudioDevice(); "
-            "Register-ObjectEvent -InputObject $engine -EventName SpeechRecognized -Action { "
-            "    $r = $Event.SourceEventArgs.Result; "
-            "    [Console]::WriteLine('KEYWORD|' + $r.Text + '|' + $r.Confidence) "
-            "} | Out-Null; "
-            "$engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple); "
-            "[Console]::WriteLine('READY'); "
+            "try { "
+            "    $engine.SetInputToDefaultAudioDevice(); "
+            "    Register-ObjectEvent -InputObject $engine -EventName SpeechRecognized -Action { "
+            "        $r = $Event.SourceEventArgs.Result; "
+            "        [Console]::WriteLine('KEYWORD|' + $r.Text + '|' + $r.Confidence) "
+            "    } | Out-Null; "
+            "    $engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple); "
+            "    [Console]::WriteLine('READY'); "
+            "} catch { "
+            "    [Console]::WriteLine('NO_AUDIO_INPUT: ' + $_.Exception.Message); "
+            "} "
             "while ($true) { Start-Sleep -Milliseconds 200 }"
         )
 
@@ -72,47 +80,51 @@ class VoiceKeywordDetector:
         except Exception:
             self._running = False
 
-    def stop(self) -> None:
-        self._running = False
-        if self._process:
-            try:
-                self._process.terminate()
-                self._process.wait(timeout=1.0)
-            except Exception:
-                try:
-                    self._process.kill()
-                except Exception:
-                    pass
-            self._process = None
-
     def _read_output(self) -> None:
-        while self._running and self._process and self._process.stdout:
-            try:
-                line = self._process.stdout.readline()
-                if not line:
+        if not self._process or not self._process.stdout:
+            return
+
+        try:
+            for line in iter(self._process.stdout.readline, ""):
+                if not line or not self._running:
                     break
                 line = line.strip()
                 if line.startswith("KEYWORD|"):
                     parts = line.split("|")
                     if len(parts) >= 3:
-                        text = parts[1].strip()
+                        matched_text = parts[1].strip().lower()
                         try:
-                            conf = float(parts[2].strip())
+                            confidence = float(parts[2].strip())
                         except ValueError:
-                            conf = 1.0
+                            confidence = 0.50
 
-                        if conf >= self.min_confidence:
-                            now = time.time()
+                        if confidence >= self.min_confidence:
                             self.event_bus.publish(
                                 VoiceKeywordDetectedEvent(
-                                    keyword=text, confidence=conf, timestamp=now
+                                    keyword=matched_text,
+                                    confidence=confidence,
+                                    timestamp=time.time(),
                                 )
                             )
                             self.event_bus.publish(
                                 LaunchTriggeredEvent(
-                                    trigger_source=f'VOICE_KEYWORD: "{text}"',
-                                    timestamp=now,
+                                    trigger_source=f"VOICE_KEYWORD:\"{matched_text}\"",
+                                    timestamp=time.time(),
                                 )
                             )
-            except Exception:
-                break
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        with self._lock:
+            self._running = False
+            if self._process:
+                try:
+                    self._process.terminate()
+                    self._process.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        self._process.kill()
+                    except Exception:
+                        pass
+                self._process = None

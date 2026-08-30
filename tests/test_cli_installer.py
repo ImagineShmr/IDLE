@@ -29,6 +29,8 @@ def test_cli_script_generation():
 
 
 def test_is_cli_installed():
+    from idle_engine.cli_installer import install_cli_tools
+    install_cli_tools()
     assert is_cli_installed() is True
     bin_dir = get_bin_dir()
     assert (bin_dir / "idle.cmd").exists()
