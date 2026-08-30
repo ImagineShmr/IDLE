@@ -67,17 +67,19 @@ def test_executor_dynamic_reopen_on_process_exit():
     event_bus = EventBus()
     apps = [
         AppTargetConfig(
-            name="Zed",
+            name="ZedMock",
             target="echo launching zed",
             app_type=AppType.COMMAND,
             enabled=True,
             delay_ms=0,
-            process_match="Zed.exe",
+            process_match="ZedMock.exe",
         ),
     ]
     executor = LaunchExecutor(apps, event_bus)
+    executor.reset_session()
     
     # Case 1: Process is not running -> launches app
+    executor.is_process_running = lambda proc_name: False
     res1 = executor.launch_all()
     assert res1[0][1] is True
     assert res1[0][2] == "Executed"

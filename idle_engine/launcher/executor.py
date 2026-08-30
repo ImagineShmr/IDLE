@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
 import time
 import webbrowser
+from pathlib import Path
 from typing import Any, List, Optional, Set
 import psutil
 
 from idle_engine.config import AppTargetConfig
 from idle_engine.core.events import EventBus, LaunchProgressEvent
 from idle_engine.core.state import AppType
+
+
+SESSION_FILE = Path.home() / ".idle_session.json"
 
 
 def _async_maximize_process_windows(pid: int, retries: int = 8, delay: float = 0.25) -> None:
@@ -64,10 +69,33 @@ class LaunchExecutor:
     def __init__(self, apps: List[AppTargetConfig], event_bus: EventBus) -> None:
         self.apps = apps
         self.event_bus = event_bus
-        self._launched_apps: Set[str] = set()
+        self._launched_apps: Set[str] = self._load_session_apps()
+
+    def _load_session_apps(self) -> Set[str]:
+        if not SESSION_FILE.exists():
+            return set()
+        try:
+            data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+            if data.get("boot_time") == psutil.boot_time():
+                return set(data.get("launched_apps", []))
+        except Exception:
+            pass
+        return set()
+
+    def _save_session_apps(self) -> None:
+        try:
+            data = {
+                "boot_time": psutil.boot_time(),
+                "updated_at": time.time(),
+                "launched_apps": list(self._launched_apps),
+            }
+            SESSION_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def reset_session(self) -> None:
         self._launched_apps.clear()
+        self._save_session_apps()
 
     def is_launched_in_session(self, app_name: str) -> bool:
         return app_name in self._launched_apps
@@ -93,18 +121,28 @@ class LaunchExecutor:
             return False, "Disabled"
 
         # 1. Real-time process liveness check:
-        # If the app has a specific process_match (e.g. Zed.exe, Antigravity.exe, firefox.exe):
         if app.process_match:
             running = self.is_process_running(app.process_match)
             if running:
                 if not force:
                     self._launched_apps.add(app.name)
+                    self._save_session_apps()
                     return True, "Already running"
             else:
                 # App was closed by user -> clear session record so it reopens!
                 self._launched_apps.discard(app.name)
+                self._save_session_apps()
 
-        # 2. Session deduplication check (for browser PWAs like YouTube Music and Google Keep):
+        # 2. For browser apps (target contains chrome or msedge):
+        # If the browser process itself is completely closed, auto-rearm them.
+        target_lower = app.target.lower()
+        if ("chrome.exe" in target_lower or "msedge.exe" in target_lower) and not app.process_match:
+            browser_proc = "chrome.exe" if "chrome.exe" in target_lower else "msedge.exe"
+            if not self.is_process_running(browser_proc):
+                self._launched_apps.discard(app.name)
+                self._save_session_apps()
+
+        # 3. Session deduplication check:
         if not force and app.name in self._launched_apps:
             return True, "Already active (session protected)"
 
@@ -112,6 +150,7 @@ class LaunchExecutor:
             try:
                 webbrowser.open(app.target, new=2)
                 self._launched_apps.add(app.name)
+                self._save_session_apps()
                 return True, "Opened URL"
             except Exception as e:
                 return False, f"URL Error: {e}"
@@ -122,7 +161,6 @@ class LaunchExecutor:
 
             try:
                 args = list(app.args)
-                target_lower = app.target.lower()
 
                 # Add fullscreen/maximized flags if enabled
                 if app.maximize:
@@ -157,6 +195,7 @@ class LaunchExecutor:
                     _async_maximize_process_windows(proc.pid)
 
                 self._launched_apps.add(app.name)
+                self._save_session_apps()
                 return True, "Launched"
             except Exception as e:
                 return False, f"Launch Error: {e}"
@@ -173,6 +212,7 @@ class LaunchExecutor:
                     creationflags=creation_flags,
                 )
                 self._launched_apps.add(app.name)
+                self._save_session_apps()
                 return True, "Executed"
             except Exception as e:
                 return False, f"Command Error: {e}"
