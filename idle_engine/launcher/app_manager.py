@@ -45,18 +45,18 @@ def print_configured_apps_table(config: IdleConfig) -> None:
     console.print()
 
 
-def print_discovered_apps_table(apps: List[DiscoveredApp], title: str = "Discovered Applications on PC") -> None:
+def print_discovered_apps_table(apps: List[DiscoveredApp], title: str = "Discovered User Applications on PC") -> None:
     table = Table(title=f"[bold green]{title} ({len(apps)} found)[/]", border_style="green")
     table.add_column("#", style="bold yellow", width=4, justify="center")
-    table.add_column("Application Name", style="bold white", width=26)
-    table.add_column("Source", style="dim cyan", width=16)
+    table.add_column("Application Name", style="bold white", width=28)
+    table.add_column("Category", style="bold cyan", width=22)
     table.add_column("Executable Path", style="dim green")
 
     for idx, app in enumerate(apps, start=1):
         table.add_row(
             str(idx),
             app.name,
-            app.source,
+            app.category,
             app.target,
         )
 
@@ -209,7 +209,10 @@ def run_interactive_app_config(config: IdleConfig) -> None:
         console.print("  [bold cyan][S][/]     : Scan & Browse all installed apps on PC")
         console.print("  [bold white][Q][/]     : Save & Return\n")
 
-        choice = Prompt.ask("Select an option", default="Q").strip()
+        try:
+            choice = Prompt.ask("Select an option", default="Q").strip()
+        except (KeyboardInterrupt, EOFError):
+            break
 
         if choice.upper() == "Q":
             break
@@ -219,25 +222,34 @@ def run_interactive_app_config(config: IdleConfig) -> None:
             console.print(f"[{'green' if success else 'red'}]{msg}[/]")
 
         elif choice.upper() == "A":
-            query = Prompt.ask("\nEnter App Name, Search Query, Executable Path, or Web URL").strip()
-            if query:
-                success, msg = add_app_to_config(config, query)
-                console.print(f"[{'green' if success else 'red'}]{msg}[/]")
+            try:
+                query = Prompt.ask("\nEnter App Name, Search Query, Executable Path, or Web URL").strip()
+                if query:
+                    success, msg = add_app_to_config(config, query)
+                    console.print(f"[{'green' if success else 'red'}]{msg}[/]")
+            except (KeyboardInterrupt, EOFError):
+                pass
 
         elif choice.upper() == "D":
-            target = Prompt.ask("\nEnter App Index # or Name to remove").strip()
-            if target:
-                success, msg = remove_app_from_config(config, target)
-                console.print(f"[{'green' if success else 'red'}]{msg}[/]")
+            try:
+                target = Prompt.ask("\nEnter App Index # or Name to remove").strip()
+                if target:
+                    success, msg = remove_app_from_config(config, target)
+                    console.print(f"[{'green' if success else 'red'}]{msg}[/]")
+            except (KeyboardInterrupt, EOFError):
+                pass
 
         elif choice.upper() == "S":
             console.print("\n[cyan]Scanning PC for installed applications...[/]")
             discovered = scanner.scan_installed_apps()
             print_discovered_apps_table(discovered)
-            pick = Prompt.ask("Enter # of app to add to workspace (or press Enter to cancel)", default="").strip()
-            if pick.isdigit():
-                idx = int(pick) - 1
-                if 0 <= idx < len(discovered):
-                    app = discovered[idx]
-                    success, msg = add_app_to_config(config, app.name, target=app.target)
-                    console.print(f"[{'green' if success else 'red'}]{msg}[/]")
+            try:
+                pick = Prompt.ask("Enter # of app to add to workspace (or press Enter to cancel)", default="").strip()
+                if pick.isdigit():
+                    idx = int(pick) - 1
+                    if 0 <= idx < len(discovered):
+                        app = discovered[idx]
+                        success, msg = add_app_to_config(config, app.name, target=app.target)
+                        console.print(f"[{'green' if success else 'red'}]{msg}[/]")
+            except (KeyboardInterrupt, EOFError):
+                pass

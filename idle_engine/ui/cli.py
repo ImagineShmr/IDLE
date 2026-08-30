@@ -27,6 +27,7 @@ from idle_engine.core.events import (
     VoiceKeywordDetectedEvent,
 )
 from idle_engine.core.state import ClapPattern, EngineState, TriggerMode
+from idle_engine.launcher.discovery import AppScanner, DiscoveredApp
 from idle_engine.launcher.executor import LaunchExecutor
 
 
@@ -46,6 +47,7 @@ class TerminalHUD:
         self.event_bus = event_bus
         self.console = Console()
         self.running = True
+        self.view_mode: str = "DASHBOARD"  # "DASHBOARD" or "APPS" or "SCAN"
 
         self.current_peak = 0.0
         self.current_filt_peak = 0.0
@@ -57,6 +59,8 @@ class TerminalHUD:
 
         self.log_messages: List[str] = []
         self.scroll_offset: int = 0
+        self.discovered_apps: List[DiscoveredApp] = []
+        self.app_feedback_msg: str = ""
 
         self.event_bus.subscribe(AudioFrameEvent, self._on_audio_frame)
         self.event_bus.subscribe(ClapDetectedEvent, self._on_clap_detected)
@@ -140,7 +144,67 @@ class TerminalHUD:
                 active_count += 1
         return f"[bold green]{active_count} Running[/], [dim]{total_count - active_count} Inactive[/]"
 
-    def _build_layout(self) -> Layout:
+    def _build_apps_layout(self) -> Layout:
+        layout = Layout()
+        layout.split_column(
+            Layout(name="header", size=3),
+            Layout(name="app_table", ratio=1),
+            Layout(name="controls", size=3),
+        )
+
+        # Header
+        header_text = Text()
+        header_text.append("⚡ I.D.L.E. - APPLICATION MANAGER", style="bold cyan")
+        header_text.append(" | ", style="dim")
+        header_text.append("Toggle apps to launch with Claps & Keywords", style="italic gold1")
+        layout["header"].update(Panel(Align.center(header_text), border_style="cyan", padding=(0, 1)))
+
+        # App Table
+        table = Table(box=None, expand=True)
+        table.add_column("#", style="bold yellow", width=4, justify="center")
+        table.add_column("State", width=12, justify="center")
+        table.add_column("App Name", style="bold white", width=22)
+        table.add_column("Type", style="dim cyan", width=12)
+        table.add_column("Maximized", style="dim", width=10, justify="center")
+        table.add_column("Target Executable / URL", style="dim green")
+
+        for idx, app in enumerate(self.config.apps, start=1):
+            state_str = "[bold green][X] ENABLED[/]" if app.enabled else "[dim red][ ] DISABLED[/]"
+            max_str = "[cyan]YES[/]" if app.maximize else "[dim]NO[/]"
+            table.add_row(
+                str(idx),
+                state_str,
+                app.name,
+                app.app_type.value,
+                max_str,
+                app.target,
+            )
+
+        feedback = f"\n[bold yellow]{self.app_feedback_msg}[/]" if self.app_feedback_msg else ""
+        layout["app_table"].update(
+            Panel(
+                table,
+                title=f"[bold cyan]Configured Workspace Apps ({len(self.config.apps)})[/] {feedback}",
+                border_style="cyan",
+                padding=(0, 1),
+            )
+        )
+
+        # Controls Bar
+        controls_markup = (
+            "[bold yellow][1-9][/] Toggle App #  |  "
+            "[bold green][S][/] Scan PC Apps  |  "
+            "[bold magenta][R][/] Reset Session  |  "
+            "[bold cyan][ESC][/]/[bold cyan][A][/] Return to Dashboard  |  "
+            "[bold red][Q][/] Quit"
+        )
+        layout["controls"].update(
+            Panel(Align.center(Text.from_markup(controls_markup)), border_style="dim white", padding=(0, 1))
+        )
+
+        return layout
+
+    def _build_dashboard_layout(self) -> Layout:
         height = max(18, self.console.size.height)
         
         middle_size = 9
@@ -265,9 +329,45 @@ class TerminalHUD:
 
         return layout
 
+    def _build_layout(self) -> Layout:
+        if self.view_mode == "APPS":
+            return self._build_apps_layout()
+        return self._build_dashboard_layout()
+
     def _handle_keys(self) -> None:
         while msvcrt.kbhit():
             ch = msvcrt.getch()
+
+            # Handle keys when in APPS mode
+            if self.view_mode == "APPS":
+                if ch in (b"\x1b", b"a", b"A"):  # ESC or A to return
+                    self.view_mode = "DASHBOARD"
+                    self.app_feedback_msg = ""
+                    self._add_log("[bold green]Returned to Live Telemetry Dashboard.[/]")
+                elif ch in (b"q", b"Q", b"\x03"):
+                    self.running = False
+                elif ch.isdigit() and ch != b"0":
+                    idx = int(ch.decode()) - 1
+                    if 0 <= idx < len(self.config.apps):
+                        app = self.config.apps[idx]
+                        app.enabled = not app.enabled
+                        self.config.save_to_file()
+                        self.executor.apps = self.config.apps
+                        state_str = "ENABLED" if app.enabled else "DISABLED"
+                        self.app_feedback_msg = f"Toggled [{idx + 1}] \"{app.name}\" -> {state_str}"
+                        self._add_log(f"[bold yellow]App [{idx + 1}] \"{app.name}\" is now {state_str}[/]")
+                elif ch in (b"r", b"R"):
+                    self.executor.reset_session()
+                    self.app_feedback_msg = "App session guard reset."
+                    self._add_log("[bold green]App session guard reset. All apps re-armed.[/]")
+                elif ch in (b"s", b"S"):
+                    scanner = AppScanner()
+                    apps = scanner.scan_installed_apps()
+                    self._add_log(f"[bold cyan]PC Scan complete: Found {len(apps)} curated apps. (Run 'idlex --scan-apps' in terminal to view full catalog)[/]")
+                    self.app_feedback_msg = f"Discovered {len(apps)} installed PC apps."
+                continue
+
+            # Handle keys in DASHBOARD mode
             if ch in (b"\x00", b"\xe0"):
                 # Extended key sequence
                 ext = msvcrt.getch()
@@ -285,20 +385,14 @@ class TerminalHUD:
                     self.scroll_offset = 0
             elif ch in (b"q", b"Q", b"\x03"):
                 self.running = False
+            elif ch in (b"a", b"A"):
+                self.view_mode = "APPS"
+                self.app_feedback_msg = ""
             elif ch in (b"t", b"T"):
                 self._add_log("[bold green]Manual Launch Triggered via Keyboard [T][/]")
                 self.event_bus.publish(
                     LaunchTriggeredEvent(trigger_source="KEYBOARD_TEST", timestamp=time.time())
                 )
-            elif ch in (b"a", b"A"):
-                from idle_engine.launcher.app_manager import run_interactive_app_config
-                self.detector.stop()
-                try:
-                    run_interactive_app_config(self.config)
-                finally:
-                    self.executor.apps = self.config.apps
-                    self.detector.start()
-                    self._add_log("[bold green]Resumed HUD with updated workspace apps.[/]")
             elif ch in (b"m", b"M"):
                 current_mode = self.detector.status.trigger_mode
                 mode_cycle = {

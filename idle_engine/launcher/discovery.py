@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -14,6 +13,7 @@ from idle_engine.core.state import AppType
 class DiscoveredApp:
     name: str
     target: str
+    category: str = "Application"
     app_type: AppType = AppType.EXECUTABLE
     args: List[str] = None
     working_dir: Optional[str] = None
@@ -22,6 +22,42 @@ class DiscoveredApp:
     def __post_init__(self):
         if self.args is None:
             self.args = []
+
+
+SYSTEM_EXCLUDE_PATHS = [
+    "system32", "syswow64", "windows administrative tools", "administrative tools",
+    "windows system", "windows accessories", "windows powershell", "ease of access",
+    "accessibility", "maintenance", "microsoft office tools", "windows security",
+    "windows security service", "windows defender"
+]
+
+EXCLUDE_NAME_KEYWORDS = [
+    "uninstall", "unins", "remove", "help", "readme", "documentation", "manual",
+    "release notes", "module docs", "odbc", "language preference", "configuration",
+    "updater", "installer", "setup", "license", "cleanmgr", "dfrgui", "iscsicpl",
+    "msconfig", "msinfo", "taskmgr", "narrator", "osk", "psr", "wfs", "regedit",
+    "command line client", "command prompt", "powershell", "diagnostics", "stack builder",
+    "linguist", "recoverydrive", "character map", "component services", "computer management",
+    "about java", "msys2", "nvm", "private browsing", "legion accessory", "python",
+    "check for updates", "git cmd", "git gui", "media player legacy", "xampp",
+    "odbc data sources", "office language", "system configuration", "system information",
+    "steps recorder", "windows fax and scan", "voiceaccess", "configure java"
+]
+
+
+def categorize_app(name: str) -> str:
+    n = name.lower()
+    if any(k in n for k in ["code", "zed", "antigravity", "studio", "pycharm", "intellij", "netbeans", "bluej", "dbeaver", "pgadmin", "postman", "burp", "git", "scenebuilder", "packet tracer", "docker"]):
+        return "Developer / IDE"
+    elif any(k in n for k in ["chrome", "firefox", "edge", "brave", "opera", "browser"]):
+        return "Web Browser"
+    elif any(k in n for k in ["discord", "telegram", "slack", "teams", "whatsapp", "zoom", "chat"]):
+        return "Communication"
+    elif any(k in n for k in ["ticktick", "notion", "obsidian", "keep", "onenote", "word", "excel", "powerpoint", "outlook", "access", "publisher", "office"]):
+        return "Productivity & Office"
+    elif any(k in n for k in ["figma", "affinity", "photoshop", "spotify", "music", "steam", "geforce", "vlc"]):
+        return "Design & Media"
+    return "Application"
 
 
 class AppScanner:
@@ -53,6 +89,7 @@ class AppScanner:
 
     def scan_installed_apps(self) -> List[DiscoveredApp]:
         discovered: Dict[str, DiscoveredApp] = {}
+        seen_targets = set()
 
         # 1. Scan Start Menu Shortcuts
         dirs = [
@@ -64,22 +101,42 @@ class AppScanner:
             if not d.exists():
                 continue
             for lnk in d.rglob("*.lnk"):
+                rel_path = str(lnk.relative_to(d)).lower()
                 name = lnk.stem
-                if any(skip in name.lower() for skip in ["uninstall", "remove", "help", "readme", "documentation", "manual", "release notes"]):
+                name_lower = name.lower()
+
+                # Exclude Windows system and administrative folders
+                if any(sys_dir in rel_path for sys_dir in SYSTEM_EXCLUDE_PATHS):
+                    continue
+
+                # Exclude internal utilities and background services
+                if any(kw in name_lower for kw in EXCLUDE_NAME_KEYWORDS):
                     continue
 
                 target, args, cwd = self._resolve_shortcut(lnk)
-                if target and target.lower().endswith(".exe") and os.path.exists(target):
-                    norm_name = name.strip()
-                    if norm_name not in discovered:
-                        discovered[norm_name] = DiscoveredApp(
-                            name=norm_name,
-                            target=target,
-                            app_type=AppType.EXECUTABLE,
-                            args=args,
-                            working_dir=cwd,
-                            source="Start Menu",
-                        )
+                if not target or not target.lower().endswith(".exe") or not os.path.exists(target):
+                    continue
+
+                target_lower = target.lower()
+                # Exclude Windows system32/syswow64 executables
+                if any(sys_path in target_lower for sys_path in ["\\windows\\system32\\", "\\windows\\syswow64\\"]):
+                    continue
+
+                # Prevent duplicate shortcuts pointing to identical binaries
+                if target_lower in seen_targets:
+                    continue
+
+                norm_name = name.strip()
+                seen_targets.add(target_lower)
+                discovered[norm_name] = DiscoveredApp(
+                    name=norm_name,
+                    target=target,
+                    category=categorize_app(norm_name),
+                    app_type=AppType.EXECUTABLE,
+                    args=args,
+                    working_dir=cwd,
+                    source="Start Menu",
+                )
 
         # 2. Scan LocalAppData Programs directory
         local_programs = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs"
@@ -87,40 +144,44 @@ class AppScanner:
             for p in local_programs.iterdir():
                 if p.is_dir():
                     app_name = p.name
-                    # Find main executable in app folder
+                    if any(kw in app_name.lower() for kw in EXCLUDE_NAME_KEYWORDS):
+                        continue
+
                     exe_candidates = []
                     for exe in p.rglob("*.exe"):
-                        if not any(skip in exe.name.lower() for skip in ["unins", "update", "crash", "helper", "elevate", "installer"]):
+                        if not any(skip in exe.name.lower() for skip in ["unins", "update", "crash", "helper", "elevate", "installer", "python"]):
                             exe_candidates.append(exe)
 
                     if exe_candidates:
-                        # Prefer exe whose name matches folder name
                         best_exe = exe_candidates[0]
                         for cand in exe_candidates:
                             if cand.stem.lower() == app_name.lower():
                                 best_exe = cand
                                 break
 
-                        if app_name not in discovered:
+                        t_lower = str(best_exe).lower()
+                        if t_lower not in seen_targets and app_name not in discovered:
+                            seen_targets.add(t_lower)
                             discovered[app_name] = DiscoveredApp(
                                 name=app_name,
                                 target=str(best_exe),
+                                category=categorize_app(app_name),
                                 app_type=AppType.EXECUTABLE,
                                 args=[],
                                 working_dir=str(best_exe.parent),
                                 source="User Programs",
                             )
 
-        # 3. Known Popular Developer Tools & Productivity Apps
+        # 3. Known Popular Developer Tools & Apps fallback
         known_tools = [
             ("Antigravity", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe")),
-            ("Zed", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Zed\bin\Zed.exe")),
+            ("Zed", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Zed\Zed.exe")),
             ("VS Code", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe")),
             ("Cursor", os.path.expandvars(r"%LOCALAPPDATA%\Programs\cursor\Cursor.exe")),
             ("Firefox", os.path.expandvars(r"%ProgramFiles%\Mozilla Firefox\firefox.exe")),
             ("Google Chrome", os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe")),
             ("Microsoft Edge", os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe")),
-            ("Discord", os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe")),
+            ("Discord", os.path.expandvars(r"%LOCALAPPDATA%\Discord\app-1.0.9253\Discord.exe")),
             ("Slack", os.path.expandvars(r"%LOCALAPPDATA%\slack\slack.exe")),
             ("Spotify", os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe")),
             ("Notion", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Notion\Notion.exe")),
@@ -131,18 +192,22 @@ class AppScanner:
         ]
 
         for name, path in known_tools:
-            if os.path.exists(path) and name not in discovered:
-                discovered[name] = DiscoveredApp(
-                    name=name,
-                    target=path,
-                    app_type=AppType.EXECUTABLE,
-                    args=[],
-                    working_dir=str(Path(path).parent),
-                    source="Detected App",
-                )
+            if os.path.exists(path):
+                t_lower = path.lower()
+                if t_lower not in seen_targets and name not in discovered:
+                    seen_targets.add(t_lower)
+                    discovered[name] = DiscoveredApp(
+                        name=name,
+                        target=path,
+                        category=categorize_app(name),
+                        app_type=AppType.EXECUTABLE,
+                        args=[],
+                        working_dir=str(Path(path).parent),
+                        source="Detected App",
+                    )
 
-        # Sort alphabetically by name
-        return sorted(list(discovered.values()), key=lambda a: a.name.lower())
+        # Sort by Category, then Name
+        return sorted(list(discovered.values()), key=lambda a: (a.category, a.name.lower()))
 
     def find_app_by_name(self, query: str) -> Optional[DiscoveredApp]:
         q_lower = query.lower().strip()
