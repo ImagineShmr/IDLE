@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from pathlib import Path
-import pytest
 from idle_engine.cli_installer import (
+    generate_bash_profile_block,
     generate_bash_script,
     generate_cmd_script,
     generate_ps_profile_block,
@@ -20,6 +19,10 @@ def test_cli_script_generation():
 
     bash_str = generate_bash_script(root)
     assert "idle_engine.main" in bash_str
+
+    bash_block = generate_bash_profile_block(root)
+    assert "alias idle=" in bash_block
+    assert "alias idlex=" in bash_block
 
     ps_str = generate_ps_profile_block(root)
     assert "function idle" in ps_str

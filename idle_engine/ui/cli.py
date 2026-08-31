@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import msvcrt
-import os
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
-import numpy as np
+
 from rich.align import Align
 from rich.console import Console
 from rich.layout import Layout
@@ -47,7 +45,7 @@ class SelectableAppItem:
     target: str
     category: str
     app_type: AppType = AppType.EXECUTABLE
-    args: List[str] = None
+    args: Optional[List[str]] = None
     is_configured: bool = False
     is_enabled: bool = False
     process_match: Optional[str] = None
@@ -162,7 +160,7 @@ class TerminalHUD:
                         target=s.target,
                         category=s.category,
                         app_type=s.app_type,
-                        args=list(s.args),
+                        args=list(s.args or []),
                         is_configured=False,
                         is_enabled=False,
                         process_match=resolve_process_match(s.target, s.args),
@@ -236,7 +234,7 @@ class TerminalHUD:
                         name=item.name,
                         target=item.target,
                         app_type=item.app_type,
-                        args=list(item.args),
+                        args=list(item.args or []),
                         enabled=True,
                         delay_ms=item.delay_ms,
                         process_match=proc_match,
@@ -344,12 +342,27 @@ class TerminalHUD:
         return "".join(chars)
 
     def _get_app_summary(self) -> str:
-        active_count = 0
-        total_count = len(self.config.apps)
+        active_apps = []
+        inactive_apps = []
         for app in self.config.apps:
+            if not app.enabled:
+                continue
             if self.executor.is_app_running(app):
-                active_count += 1
-        return f"[bold green]{active_count} Running[/], [dim]{total_count - active_count} Inactive[/]"
+                active_apps.append(app.name)
+            else:
+                inactive_apps.append(app.name)
+
+        active_count = len(active_apps)
+        inactive_count = len(inactive_apps)
+
+        if inactive_count == 0:
+            return f"[bold green]{active_count} Running (All Active)[/]"
+
+        names_str = ", ".join(inactive_apps)
+        if len(names_str) > 26:
+            names_str = names_str[:23] + "..."
+
+        return f"[bold green]{active_count} Running[/], [dim yellow]{inactive_count} Inactive[/] [dim red]({names_str})[/]"
 
     def _build_confirm_layout(self) -> Layout:
         added, removed, total_active = self.staged_diff
@@ -775,10 +788,13 @@ class TerminalHUD:
         all_kws = [f'"{kw}"' for kw in self.config.keywords.keywords]
         self._add_log(f"Voice Keywords Active: {', '.join(all_kws)}")
 
-        with Live(self._build_layout(), refresh_per_second=20, console=self.console, screen=True) as live:
-            while self.running:
-                self._handle_keys()
-                live.update(self._build_layout())
-                time.sleep(0.05)
-
-        self.detector.stop()
+        try:
+            with Live(self._build_layout(), refresh_per_second=20, console=self.console, screen=True) as live:
+                while self.running:
+                    self._handle_keys()
+                    live.update(self._build_layout())
+                    time.sleep(0.05)
+        except (KeyboardInterrupt, SystemExit):
+            pass
+        finally:
+            self.detector.stop()

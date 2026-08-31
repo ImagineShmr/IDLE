@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-import pytest
-from idle_engine.config import AppTargetConfig, IdleConfig
-from idle_engine.core.state import AppType
+
+from idle_engine.config import IdleConfig
 from idle_engine.launcher.app_manager import (
     add_app_to_config,
     remove_app_from_config,

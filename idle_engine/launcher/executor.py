@@ -7,13 +7,13 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
+
 import psutil
 
 from idle_engine.config import AppTargetConfig
 from idle_engine.core.events import EventBus, LaunchProgressEvent
 from idle_engine.core.state import AppType
-
 
 SESSION_FILE = Path.home() / ".idle_session.json"
 
@@ -126,20 +126,126 @@ class LaunchExecutor:
                 continue
         return False
 
-    def is_pwa_running(self, target_url: str) -> bool:
-        if not target_url:
+    def _get_dynamic_pwa_ids(self) -> Dict[str, str]:
+        """Dynamically scans installed Chrome / Edge PWA shortcuts for app IDs."""
+        pwa_map: Dict[str, str] = {}
+        if os.name != "nt":
+            return pwa_map
+
+        app_data = Path(os.environ.get("APPDATA", ""))
+        search_dirs = [
+            app_data / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Chrome Apps",
+            app_data / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Edge Apps",
+            app_data / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        try:
+            import win32com.client
+            shell = win32com.client.Dispatch("WScript.Shell")
+            for d in search_dirs:
+                if d.exists():
+                    for lnk in d.rglob("*.lnk"):
+                        try:
+                            sc = shell.CreateShortcut(str(lnk))
+                            args = sc.Arguments or ""
+                            for part in args.split(" "):
+                                if part.startswith("--app-id="):
+                                    app_id = part.split("=")[1].strip()
+                                    pwa_map[lnk.stem.lower().strip()] = app_id
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        return pwa_map
+
+    def _is_pwa_window_open(self, app_name: str, target_url: str = "") -> bool:
+        """Checks if a visible desktop window matching the PWA name or URL is open."""
+        if os.name != "nt":
             return False
-        target_clean = target_url.lower().replace("https://", "").replace("http://", "").rstrip("/")
+
+        keywords = set()
+        if app_name:
+            n_lower = app_name.lower().strip()
+            keywords.add(n_lower)
+            if "yt " in n_lower:
+                keywords.add(n_lower.replace("yt ", "youtube "))
+            if "youtube" in n_lower:
+                keywords.add("youtube music")
+                keywords.add("youtube")
+
+        if target_url:
+            clean = target_url.lower().replace("https://", "").replace("http://", "").rstrip("/")
+            domain = clean.split("/")[0].replace("www.", "")
+            parts = domain.split(".")
+            if len(parts) >= 2:
+                keywords.add(parts[-2])
+
+        if not keywords:
+            return False
+
+        found = False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, ctypes.c_void_p)
+
+            def cb(hwnd, _):
+                nonlocal found
+                if user32.IsWindowVisible(hwnd):
+                    buf = ctypes.create_unicode_buffer(512)
+                    length = user32.GetWindowTextW(hwnd, buf, 512)
+                    if length > 0:
+                        title = buf.value.lower().strip()
+                        if title:
+                            pid = wintypes.DWORD()
+                            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                            try:
+                                pname = psutil.Process(pid.value).name().lower()
+                                if pname in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "chrome_proxy.exe"):
+                                    if any(kw in title for kw in keywords):
+                                        found = True
+                                        return False
+                            except Exception:
+                                pass
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(cb), 0)
+        except Exception:
+            pass
+        return found
+
+    def is_pwa_running(self, target_url: str, app_name: Optional[str] = None) -> bool:
+        if not target_url and not app_name:
+            return False
+
+        # 1. Check live window titles on desktop
+        if self._is_pwa_window_open(app_name or "", target_url or ""):
+            return True
+
+        # 2. Check dynamically discovered PWA app IDs from system shortcuts
+        pwa_map = self._get_dynamic_pwa_ids()
+        target_app_id = None
+        if app_name:
+            n_clean = app_name.lower().strip()
+            target_app_id = pwa_map.get(n_clean)
+            if not target_app_id:
+                for k, v in pwa_map.items():
+                    if k in n_clean or n_clean in k:
+                        target_app_id = v
+                        break
+
+        target_clean = target_url.lower().replace("https://", "").replace("http://", "").rstrip("/") if target_url else ""
+
         for proc in psutil.process_iter(["name", "cmdline"]):
             try:
                 name = (proc.info.get("name") or "").lower()
-                if name in ("chrome.exe", "msedge.exe", "brave.exe"):
+                if name in ("chrome.exe", "msedge.exe", "brave.exe", "chrome_proxy.exe"):
                     cmd = proc.info.get("cmdline") or []
                     for arg in cmd:
                         arg_str = str(arg).lower()
-                        if "--app=" in arg_str and target_clean in arg_str:
+                        if target_clean and ("--app=" in arg_str or target_clean in arg_str):
                             return True
-                        if "--app-id=" in arg_str and target_clean in arg_str:
+                        if target_app_id and (f"--app-id={target_app_id.lower()}" in arg_str or target_app_id.lower() in arg_str):
                             return True
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
@@ -157,7 +263,7 @@ class LaunchExecutor:
         pwa_url = next((str(arg)[6:] for arg in app.args if str(arg).startswith("--app=")), None)
         target_lower = app.target.lower()
         if pwa_url:
-            if self.is_pwa_running(pwa_url):
+            if self.is_pwa_running(pwa_url, app.name):
                 return True
             browser_proc = "chrome.exe" if "chrome.exe" in target_lower else ("msedge.exe" if "msedge.exe" in target_lower else None)
             if browser_proc and not self.is_process_running(browser_proc):
@@ -166,14 +272,10 @@ class LaunchExecutor:
                 return False
             return self.is_launched_in_session(app.name)
 
-        # 3. Generic Browser detection
+        # 3. Standalone Browser detection (e.g. Google Chrome, Microsoft Edge)
         if "chrome.exe" in target_lower or "msedge.exe" in target_lower:
             browser_proc = "chrome.exe" if "chrome.exe" in target_lower else "msedge.exe"
-            if not self.is_process_running(browser_proc):
-                self._launched_apps.discard(app.name)
-                self._save_session_apps()
-                return False
-            return self.is_launched_in_session(app.name)
+            return self.is_process_running(browser_proc)
 
         # 4. Session tracking fallback
         return self.is_launched_in_session(app.name)
@@ -219,26 +321,51 @@ class LaunchExecutor:
 
                 cmd = [app.target] + args
                 cwd = app.working_directory if app.working_directory and os.path.exists(app.working_directory) else None
-                creation_flags = 0
-                startupinfo = None
 
+                # On Windows, try ShellExecuteW first for complete terminal & job detachment
+                launched_via_shell = False
                 if os.name == "nt":
-                    creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-                    if app.maximize:
-                        startupinfo = subprocess.STARTUPINFO()
-                        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                        startupinfo.wShowWindow = 3  # SW_MAXIMIZE
+                    try:
+                        import ctypes
+                        show_cmd = 3 if app.maximize else 1  # 3 = SW_MAXIMIZE, 1 = SW_SHOWNORMAL
+                        params = " ".join([f'"{a}"' if (" " in a and not a.startswith('"')) else a for a in args]) if args else None
+                        res = ctypes.windll.shell32.ShellExecuteW(
+                            None,
+                            "open",
+                            str(app.target),
+                            params,
+                            str(cwd) if cwd else None,
+                            show_cmd,
+                        )
+                        if res > 32:
+                            launched_via_shell = True
+                    except Exception:
+                        launched_via_shell = False
 
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=cwd,
-                    creationflags=creation_flags,
-                    startupinfo=startupinfo,
-                    close_fds=True,
-                )
+                if not launched_via_shell:
+                    creation_flags = 0
+                    startupinfo = None
+                    if os.name == "nt":
+                        # 0x01000000 = CREATE_BREAKAWAY_FROM_JOB, ensures closing terminal doesn't kill child processes
+                        creation_flags = 0x01000000 | subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                        if app.maximize:
+                            startupinfo = subprocess.STARTUPINFO()
+                            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                            startupinfo.wShowWindow = 3  # SW_MAXIMIZE
 
-                if app.maximize and proc.pid:
-                    _async_maximize_process_windows(proc.pid)
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=cwd,
+                        creationflags=creation_flags,
+                        startupinfo=startupinfo,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                    )
+
+                    if app.maximize and proc and proc.pid:
+                        _async_maximize_process_windows(proc.pid)
 
                 self._launched_apps.add(app.name)
                 self._save_session_apps()

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
-import pytest
+
 from idle_engine.config import AppTargetConfig
 from idle_engine.core.events import EventBus
 from idle_engine.core.state import AppType
@@ -79,19 +78,19 @@ def test_executor_dynamic_reopen_on_process_exit():
     executor.reset_session()
     
     # Case 1: Process is not running -> launches app
-    executor.is_process_running = lambda proc_name: False
+    executor.is_process_running = lambda process_match: False
     res1 = executor.launch_all()
     assert res1[0][1] is True
     assert res1[0][2] == "Executed"
     
     # Simulate process running
-    executor.is_process_running = lambda proc_name: True
+    executor.is_process_running = lambda process_match: True
     res2 = executor.launch_all()
     assert res2[0][1] is True
     assert res2[0][2] == "Already running"
     
     # Simulate user closed the process (process not running)
-    executor.is_process_running = lambda proc_name: False
+    executor.is_process_running = lambda process_match: False
     event_bus.stop()
 
 

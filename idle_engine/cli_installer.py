@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 from typing import List, Tuple
 
-
 CLI_START_MARKER = "# <IDLE_CLI_INTEGRATION_START>"
 CLI_END_MARKER = "# <IDLE_CLI_INTEGRATION_END>"
 
@@ -41,6 +40,26 @@ def get_powershell_profile_paths() -> List[Path]:
             profile_paths.append(doc / ps_dir / "Microsoft.PowerShell_profile.ps1")
 
     return profile_paths
+
+
+def get_bash_profile_paths() -> List[Path]:
+    home = Path.home()
+    return [
+        home / ".bashrc",
+        home / ".bash_profile",
+    ]
+
+
+def generate_bash_profile_block(idle_root: Path) -> str:
+    idle_posix = str(idle_root).replace("\\", "/")
+    return f"""{CLI_START_MARKER}
+# I.D.L.E. - Intelligent Digital Launch Engine Bash Integration
+alias idle='"{idle_posix}/bin/idle"'
+alias idlex='"{idle_posix}/bin/idlex"'
+alias start-idle='"{idle_posix}/bin/start-idle"'
+alias idle-engine='"{idle_posix}/bin/idle-engine"'
+{CLI_END_MARKER}
+"""
 
 
 def generate_cmd_script(idle_root: Path) -> str:
@@ -180,6 +199,32 @@ def install_cli_tools() -> Tuple[bool, List[str]]:
             continue
 
     actions.append(f"Configured PowerShell profiles in {configured_profiles} locations")
+
+    # 5. Configure Bash profiles (~/.bashrc, ~/.bash_profile)
+    bash_block = generate_bash_profile_block(idle_root)
+    bash_paths = get_bash_profile_paths()
+    configured_bash = 0
+    for b_path in bash_paths:
+        try:
+            existing = ""
+            if b_path.exists():
+                existing = b_path.read_text(encoding="utf-8")
+
+            if CLI_START_MARKER in existing:
+                start_idx = existing.find(CLI_START_MARKER)
+                end_idx = existing.find(CLI_END_MARKER) + len(CLI_END_MARKER)
+                new_content = existing[:start_idx].rstrip() + "\n\n" + bash_block + "\n" + existing[end_idx:].lstrip()
+            else:
+                new_content = existing.rstrip() + "\n\n" + bash_block if existing else bash_block
+
+            b_path.write_text(new_content.strip() + "\n", encoding="utf-8")
+            configured_bash += 1
+        except Exception:
+            continue
+
+    if configured_bash > 0:
+        actions.append(f"Configured Bash profile aliases in {configured_bash} files (~/.bashrc)")
+
     return True, actions
 
 
@@ -241,7 +286,21 @@ def uninstall_cli_tools() -> Tuple[bool, List[str]]:
             except Exception:
                 pass
 
-    actions.append("Removed PowerShell profile function aliases")
+    # 5. Remove from Bash profiles
+    bash_paths = get_bash_profile_paths()
+    for b_path in bash_paths:
+        if b_path.exists():
+            try:
+                content = b_path.read_text(encoding="utf-8")
+                if CLI_START_MARKER in content:
+                    start_idx = content.find(CLI_START_MARKER)
+                    end_idx = content.find(CLI_END_MARKER) + len(CLI_END_MARKER)
+                    cleaned = content[:start_idx].rstrip() + "\n" + content[end_idx:].lstrip()
+                    b_path.write_text(cleaned.strip() + "\n", encoding="utf-8")
+            except Exception:
+                pass
+
+    actions.append("Removed profile function aliases and shortcuts")
     return True, actions
 
 
