@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from idle_engine.core.state import AppType
 
@@ -14,7 +14,7 @@ class DiscoveredApp:
     target: str
     category: str = "Application"
     app_type: AppType = AppType.EXECUTABLE
-    args: List[str] = None
+    args: Optional[List[str]] = None
     working_dir: Optional[str] = None
     source: str = "Start Menu"
 
@@ -85,20 +85,22 @@ def categorize_app(name: str) -> str:
 
 class AppScanner:
     def __init__(self) -> None:
-        self._shell = None
+        self._shell: Any = None
+        self._shell_initialized: bool = False
 
-    def _get_wscript_shell(self):
-        if self._shell is None:
+    def _get_wscript_shell(self) -> Any:
+        if not self._shell_initialized:
+            self._shell_initialized = True
             try:
                 import win32com.client
                 self._shell = win32com.client.Dispatch("WScript.Shell")
             except Exception:
-                self._shell = False
+                self._shell = None
         return self._shell
 
     def _resolve_shortcut(self, lnk_path: Path) -> tuple[Optional[str], List[str], Optional[str]]:
-        shell = self._get_wscript_shell()
-        if not shell:
+        shell: Any = self._get_wscript_shell()
+        if shell is None:
             return None, [], None
         try:
             sc = shell.CreateShortcut(str(lnk_path))

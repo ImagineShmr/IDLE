@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-import pytest
+
 from idle_engine.config import IdleConfig
 from idle_engine.core.state import ClapPattern
 

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-import pytest
 from idle_engine.autostart import disable_autostart, enable_autostart, get_shortcut_path, is_autostart_enabled
 
 

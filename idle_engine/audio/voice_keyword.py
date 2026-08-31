@@ -7,7 +7,6 @@ import time
 from typing import List, Optional
 
 from idle_engine.core.events import EventBus, LaunchTriggeredEvent, VoiceKeywordDetectedEvent
-from idle_engine.core.state import TriggerMode
 
 
 class VoiceKeywordDetector:

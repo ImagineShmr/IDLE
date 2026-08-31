@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import time
-import pytest
-from idle_engine.config import IdleConfig, VoiceKeywordConfig
-from idle_engine.core.events import EventBus, LaunchTriggeredEvent, VoiceKeywordDetectedEvent
-from idle_engine.core.state import TriggerMode
-from idle_engine.audio.voice_keyword import VoiceKeywordDetector
+
 from idle_engine.audio.detector import AudioDetector
+from idle_engine.audio.voice_keyword import VoiceKeywordDetector
+from idle_engine.config import IdleConfig
+from idle_engine.core.events import EventBus
+from idle_engine.core.state import TriggerMode
 
 
 def test_keyword_config_defaults():

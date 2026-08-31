@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import io
-import os
 import threading
-from typing import Optional
+from typing import Any, Optional
+
 import numpy as np
-import sounddevice as sd
-import soundfile as sf
 import pyttsx3
+import sounddevice as sd
 
 from idle_engine.config import VoiceConfig
 
@@ -65,9 +63,12 @@ class VoiceEngine:
                 engine = pyttsx3.init()
                 engine.setProperty("rate", self.config.speech_rate)
                 engine.setProperty("volume", self.config.volume)
-                voices = engine.getProperty("voices")
+                voices_raw = engine.getProperty("voices")
+                voices: list[Any] = list(voices_raw) if isinstance(voices_raw, (list, tuple)) else []
                 if voices and 0 <= self.config.voice_index < len(voices):
-                    engine.setProperty("voice", voices[self.config.voice_index].id)
+                    voice_obj = voices[self.config.voice_index]
+                    voice_id = getattr(voice_obj, "id", str(voice_obj))
+                    engine.setProperty("voice", voice_id)
                 engine.say(phrase)
                 engine.runAndWait()
             except Exception:

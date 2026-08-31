@@ -4,8 +4,10 @@ import os
 import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
+
 import yaml
+
 from idle_engine.core.state import AppType, ClapPattern, TriggerMode
 
 

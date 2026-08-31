@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import queue
 import threading
-from typing import Any, Callable, Dict, List, Type, TypeVar
 from dataclasses import dataclass
-from idle_engine.core.state import EngineState, AudioMetrics
+from typing import Any, Callable, Dict, List, Type, TypeVar
+
+from idle_engine.core.state import AudioMetrics, EngineState
 
 T = TypeVar("T")
 

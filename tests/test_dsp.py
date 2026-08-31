@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
+
 from idle_engine.audio.dsp import AcousticDSP
 
 

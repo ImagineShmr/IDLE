@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import List, Optional
+
 from rich.console import Console
 from rich.prompt import Prompt
 from rich.table import Table
@@ -10,7 +11,6 @@ from rich.table import Table
 from idle_engine.config import AppTargetConfig, IdleConfig
 from idle_engine.core.state import AppType
 from idle_engine.launcher.discovery import AppScanner, DiscoveredApp, resolve_process_match
-
 
 console = Console()
 
@@ -124,7 +124,7 @@ def add_app_to_config(
         name=discovered.name,
         target=discovered.target,
         app_type=discovered.app_type,
-        args=args or discovered.args,
+        args=list(args or discovered.args or []),
         enabled=True,
         delay_ms=delay_ms,
         process_match=proc_match,

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import time
-import numpy as np
-import pytest
+
 from idle_engine.audio.detector import AudioDetector
 from idle_engine.config import AudioConfig
 from idle_engine.core.events import EventBus, LaunchTriggeredEvent

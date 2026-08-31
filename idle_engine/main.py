@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+
 import sounddevice as sd
 
 from idle_engine.audio.detector import AudioDetector
@@ -68,10 +69,8 @@ def run_test_launch(config: IdleConfig) -> None:
 
 
 def main() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8")
+    getattr(sys.stdout, "reconfigure", lambda **kw: None)(encoding="utf-8")
+    getattr(sys.stderr, "reconfigure", lambda **kw: None)(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
         prog="idle-engine",

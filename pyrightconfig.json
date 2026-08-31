@@ -1,0 +1,11 @@
+{
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "basic",
+  "reportMissingImports": false,
+  "reportMissingModuleSource": false,
+  "include": [
+    "idle_engine",
+    "tests"
+  ]
+}
+

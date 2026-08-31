@@ -4,6 +4,7 @@ import os
 import shutil
 import winreg
 from typing import List, Optional
+
 from idle_engine.config import AppTargetConfig
 from idle_engine.core.state import AppType
 

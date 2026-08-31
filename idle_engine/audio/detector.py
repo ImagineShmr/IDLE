@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import time
 import threading
+import time
 from typing import Any, Optional
+
 import numpy as np
 import sounddevice as sd
 
@@ -112,7 +113,8 @@ class AudioDetector:
             dtype="float32",
             callback=self._audio_callback,
         )
-        self._stream.start()
+        if self._stream:
+            self._stream.start()
 
         if self._keyword_detector and self.status.trigger_mode != TriggerMode.CLAP_ONLY:
             self._keyword_detector.start()
@@ -272,7 +274,6 @@ class AudioDetector:
         dur = duration_sec or self.config.calibration_duration_sec
         self._set_state(EngineState.CALIBRATING, f"Calibrating room noise for {dur:.1f}s")
         frames = []
-        num_chunks = int(dur * self.config.sample_rate / self.config.chunk_size)
 
         def temp_callback(indata, frames_count, time_info, status):
             frames.append(indata[:, 0].copy())
