@@ -214,6 +214,50 @@ class LaunchExecutor:
             pass
         return found
 
+    def _is_regular_browser_window_open(self, browser_name: str = "chrome") -> bool:
+        """Checks if a standard/regular browser window (with tabs/URL bar) is open."""
+        if os.name != "nt":
+            return False
+
+        found = False
+        target_procs = ("chrome.exe",) if "chrome" in browser_name.lower() else ("msedge.exe", "brave.exe")
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, ctypes.c_void_p)
+
+            def cb(hwnd, _):
+                nonlocal found
+                if user32.IsWindowVisible(hwnd):
+                    buf = ctypes.create_unicode_buffer(512)
+                    length = user32.GetWindowTextW(hwnd, buf, 512)
+                    if length > 0:
+                        title = buf.value.strip()
+                        if title:
+                            pid = wintypes.DWORD()
+                            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                            try:
+                                pname = psutil.Process(pid.value).name().lower()
+                                if pname in target_procs:
+                                    t_lower = title.lower()
+                                    if "chrome" in browser_name.lower():
+                                        if t_lower.endswith(" - google chrome") or t_lower == "google chrome":
+                                            found = True
+                                            return False
+                                    elif "edge" in browser_name.lower():
+                                        if "microsoft edge" in t_lower:
+                                            found = True
+                                            return False
+                            except Exception:
+                                pass
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(cb), 0)
+        except Exception:
+            pass
+        return found
+
     def is_pwa_running(self, target_url: str, app_name: Optional[str] = None) -> bool:
         if not target_url and not app_name:
             return False
@@ -273,9 +317,16 @@ class LaunchExecutor:
             return self.is_launched_in_session(app.name)
 
         # 3. Standalone Browser detection (e.g. Google Chrome, Microsoft Edge)
-        if "chrome.exe" in target_lower or "msedge.exe" in target_lower:
-            browser_proc = "chrome.exe" if "chrome.exe" in target_lower else "msedge.exe"
-            return self.is_process_running(browser_proc)
+        if "chrome.exe" in target_lower or "msedge.exe" in target_lower or "brave.exe" in target_lower:
+            browser_name = "chrome" if "chrome.exe" in target_lower else ("msedge" if "msedge.exe" in target_lower else "brave")
+            browser_proc = f"{browser_name}.exe"
+            if not self.is_process_running(browser_proc):
+                self._launched_apps.discard(app.name)
+                self._save_session_apps()
+                return False
+            if self._is_regular_browser_window_open(browser_name):
+                return True
+            return self.is_launched_in_session(app.name)
 
         # 4. Session tracking fallback
         return self.is_launched_in_session(app.name)
@@ -322,50 +373,47 @@ class LaunchExecutor:
                 cmd = [app.target] + args
                 cwd = app.working_directory if app.working_directory and os.path.exists(app.working_directory) else None
 
-                # On Windows, try ShellExecuteW first for complete terminal & job detachment
-                launched_via_shell = False
+                proc = None
                 if os.name == "nt":
-                    try:
-                        import ctypes
-                        show_cmd = 3 if app.maximize else 1  # 3 = SW_MAXIMIZE, 1 = SW_SHOWNORMAL
-                        params = " ".join([f'"{a}"' if (" " in a and not a.startswith('"')) else a for a in args]) if args else None
-                        res = ctypes.windll.shell32.ShellExecuteW(
-                            None,
-                            "open",
-                            str(app.target),
-                            params,
-                            str(cwd) if cwd else None,
-                            show_cmd,
-                        )
-                        if res > 32:
-                            launched_via_shell = True
-                    except Exception:
-                        launched_via_shell = False
-
-                if not launched_via_shell:
-                    creation_flags = 0
                     startupinfo = None
-                    if os.name == "nt":
-                        # 0x01000000 = CREATE_BREAKAWAY_FROM_JOB, ensures closing terminal doesn't kill child processes
-                        creation_flags = 0x01000000 | subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-                        if app.maximize:
-                            startupinfo = subprocess.STARTUPINFO()
-                            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                            startupinfo.wShowWindow = 3  # SW_MAXIMIZE
+                    if app.maximize:
+                        startupinfo = subprocess.STARTUPINFO()
+                        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                        startupinfo.wShowWindow = 3  # SW_MAXIMIZE
 
+                    # 0x01000000 = CREATE_BREAKAWAY_FROM_JOB, ensures closing terminal doesn't kill child processes
+                    flags_to_try = [
+                        0x01000000 | subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                        subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                        0,
+                    ]
+                    for flags in flags_to_try:
+                        try:
+                            proc = subprocess.Popen(
+                                cmd,
+                                cwd=cwd,
+                                creationflags=flags,
+                                startupinfo=startupinfo,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                close_fds=True,
+                            )
+                            break
+                        except OSError:
+                            continue
+                else:
                     proc = subprocess.Popen(
                         cmd,
                         cwd=cwd,
-                        creationflags=creation_flags,
-                        startupinfo=startupinfo,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         close_fds=True,
                     )
 
-                    if app.maximize and proc and proc.pid:
-                        _async_maximize_process_windows(proc.pid)
+                if app.maximize and proc and proc.pid:
+                    _async_maximize_process_windows(proc.pid)
 
                 self._launched_apps.add(app.name)
                 self._save_session_apps()
