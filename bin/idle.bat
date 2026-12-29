@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set "IDLE_ROOT=C:\ProjectDevelopment\IDLE"
+for %%I in ("%~dp0..") do set "IDLE_ROOT=%%~fI"
 if "%~1"=="" (
     "%IDLE_ROOT%\bin\idle-engine.exe" --hud
 ) else (

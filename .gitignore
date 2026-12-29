@@ -1,17 +1,7 @@
-# Python & Virtual Environments
-.venv/
-venv/
-env/
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-.pytest_cache/
-*.egg-info/
+# Build & Runtime State
 dist/
 build/
-
-# I.D.L.E. Runtime State & Logs
+idle_config.yaml
 .idle_session.json
 *.log
 scratch/
@@ -21,3 +11,4 @@ WindowsPowerShell/
 # OS Specific
 .DS_Store
 Thumbs.db
+.agents/

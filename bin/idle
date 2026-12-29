@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-export IDLE_ROOT="C:\ProjectDevelopment\IDLE"
+IDLE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export IDLE_ROOT
 if [ $# -eq 0 ]; then
-    "C:/ProjectDevelopment/IDLE/bin/idle-engine.exe" --hud
+    "$IDLE_ROOT/bin/idle-engine.exe" --hud
 else
-    "C:/ProjectDevelopment/IDLE/bin/idle-engine.exe" "$@"
+    "$IDLE_ROOT/bin/idle-engine.exe" "$@"
 fi

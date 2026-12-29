@@ -165,9 +165,9 @@ test "detector double clap and single clap fsm" {
 }
 
 test "zed launch strips IDLE repo path and preserves explicit other repo" {
-    let root = "C:\\ProjectDevelopment\\IDLE"
+    let root = "C:\\MyProject\\IDLE"
     let zed = "C:\\Users\\test\\AppData\\Local\\Programs\\Zed\\Zed.exe"
-    let dirty_args: [str; 1] = ["c:/projectdevelopment/idle/"]
+    let dirty_args: [str; 1] = ["c:/myproject/idle/"]
     let (ca, cw) = idle_engine.executor.sanitize_zed_launch(zed, dirty_args, .Some(root.clone()), root)
     assert ca.is_empty()
     assert cw is .None
@@ -181,8 +181,8 @@ test "zed launch strips IDLE repo path and preserves explicit other repo" {
     let old_zed_cfg = idle_engine.config.AppTargetConfig {
         name: "Zed",
         target: zed,
-        args: ["C:\\ProjectDevelopment\\IDLE"],
-        working_directory: .Some("C:\\ProjectDevelopment\\IDLE"),
+        args: ["C:\\MyProject\\IDLE"],
+        working_directory: .Some("C:\\MyProject\\IDLE"),
     }
     let (_, plan_args, plan_wd, is_pwa, _) = idle_engine.executor.resolve_launch_plan(old_zed_cfg, [], root)
     assert !is_pwa
@@ -191,11 +191,11 @@ test "zed launch strips IDLE repo path and preserves explicit other repo" {
 }
 
 test "split_win_args preserves quoted Firefox PWA flags" {
-    let raw = "\"-taskbar-tab\" \"82658b54-3bcf\" \"-new-window\" \"https://music.youtube.com/?source=pwa\" \"-profile\" \"C:\\Users\\My Name\\Firefox\""
+    let raw = "\"-taskbar-tab\" \"00000000-0000\" \"-new-window\" \"https://music.youtube.com/?source=pwa\" \"-profile\" \"C:\\Users\\My Name\\Firefox\""
     let args = idle_engine.win32.split_win_args(raw)
     assert args.len() == 6
     assert args[0] == "-taskbar-tab"
-    assert args[1] == "82658b54-3bcf"
+    assert args[1] == "00000000-0000"
     assert args[3] == "https://music.youtube.com/?source=pwa"
     assert args[5] == "C:\\Users\\My Name\\Firefox"
 }
@@ -216,9 +216,9 @@ test "pwa matching and launch upgrade prefer installed Chrome PWA over generic -
             name: "YouTube Music",
             browser: "firefox",
             target: "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
-            args: ["-taskbar-tab", "82658b54-3bcf", "-new-window", "https://music.youtube.com/?source=pwa"],
+            args: ["-taskbar-tab", "00000000-0000", "-new-window", "https://music.youtube.com/?source=pwa"],
             working_dir: "C:\\Program Files\\Mozilla Firefox",
-            app_id: "82658b54-3bcf",
+            app_id: "00000000-0000",
             url: "https://music.youtube.com/?source=pwa",
             priority: 4,
         },
@@ -231,7 +231,7 @@ test "pwa matching and launch upgrade prefer installed Chrome PWA over generic -
         args: ["--app=https://music.youtube.com", "--start-maximized"],
         process_match: .None,
     }
-    let (tgt, args, _, is_pwa, _) = idle_engine.executor.resolve_launch_plan(legacy_cfg, pwas, "C:\\ProjectDevelopment\\IDLE")
+    let (tgt, args, _, is_pwa, _) = idle_engine.executor.resolve_launch_plan(legacy_cfg, pwas, "C:\\MyProject\\IDLE")
     assert is_pwa
     assert tgt.ends_with("chrome_proxy.exe")
     assert args.contains("--app-id=cinhimbnkkaeohfgghhklpknlkffjgod")
@@ -241,7 +241,7 @@ test "pwa matching and launch upgrade prefer installed Chrome PWA over generic -
         target: "https://music.youtube.com",
         app_type: .Url,
     }
-    let (utgt, uargs, _, u_is_pwa, _) = idle_engine.executor.resolve_launch_plan(url_cfg, pwas, "C:\\ProjectDevelopment\\IDLE")
+    let (utgt, uargs, _, u_is_pwa, _) = idle_engine.executor.resolve_launch_plan(url_cfg, pwas, "C:\\MyProject\\IDLE")
     assert u_is_pwa
     assert utgt.ends_with("chrome_proxy.exe")
     assert uargs.contains("--app-id=cinhimbnkkaeohfgghhklpknlkffjgod")
@@ -257,7 +257,7 @@ test "resolve_process_match skips proxy and firefox taskbar-tab PWAs" {
 }
 
 test "cli script generators point directly to native idle-engine.exe" {
-    let root = "C:\\ProjectDevelopment\\IDLE"
+    let root = "C:\\MyProject\\IDLE"
     let cmd = idle_engine.cli_installer.generate_cmd_script(root)
     assert cmd.contains("idle-engine.exe")
     assert !cmd.contains("python.exe")

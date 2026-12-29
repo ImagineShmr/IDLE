@@ -1,6 +1,28 @@
 # Intelligent Digital Launch Engine (I.D.L.E.)
 
-I.D.L.E. is a local, dual-trigger workspace orchestrator for Windows. It monitors your microphone in the background and silently launches your workspace tools whenever you **clap your hands** or speak a **voice keyword** (*"wake up"*, *"les gro"*).
+I.D.L.E. is a local, dual-trigger workspace orchestrator for Windows written in [Blood Lang](https://github.com/anomalyco/blood) (`v0.0.26`). It monitors your microphone in the background and launches your workspace tools whenever you **clap your hands** or speak a **voice keyword** (*"wake up"*, *"les gro"*).
+
+---
+
+## Get Started
+
+Clone the repository, copy the example config if you want to customize apps before first launch, register the global terminal commands, and run `idlex`:
+
+```powershell
+git clone https://github.com/ImagineShmr/IDLE.git
+cd IDLE
+Copy-Item idle_config.example.yaml idle_config.yaml   # Optional; generated automatically on first run
+.\install_terminal_command.bat                        # Registers idle, idlex, start-idle, idle-engine
+idlex                                                 # Or double-click start_idle.bat
+```
+
+Or paste this prompt into your coding agent:
+
+```text
+Set up IDLE from https://github.com/ImagineShmr/IDLE.
+```
+
+*(A prebuilt Windows x64 binary is included at `bin\idle-engine.exe`. To rebuild from source, install [Blood](https://github.com/anomalyco/blood) `0.0.26` with Clang 16+, `lld-link`, and MSVC Build Tools / Windows SDK, then run `.\build.ps1`.)*
 
 ---
 
@@ -9,10 +31,10 @@ I.D.L.E. is a local, dual-trigger workspace orchestrator for Windows. It monitor
 By default, I.D.L.E. ships with a sample 5-app developer setup (used as an example preset):
 
 1. **Antigravity** (`Antigravity.exe`) &mdash; Opens full screen in your workspace directory
-2. **Zed Editor** (`Zed.exe`) &mdash; Opens full screen in your workspace directory
+2. **Zed Editor** (`Zed.exe`) &mdash; Restores your previous session without overwriting "This Window"
 3. **Mozilla Firefox** (`firefox.exe`) &mdash; Opens maximized
-4. **YouTube Music** (`https://music.youtube.com`) &mdash; Standalone Chrome/Edge PWA window
-5. **Google Keep** (`https://keep.google.com`) &mdash; Standalone Chrome/Edge PWA window
+4. **YouTube Music** (`https://music.youtube.com`) &mdash; Opens your installed Chrome/Edge/Brave/Firefox PWA when available
+5. **Google Keep** (`https://keep.google.com`) &mdash; Opens your installed Chrome/Edge/Brave/Firefox PWA when available
 
 > **Note**: The default 5 applications are just sample preferences. You can customize, replace, or add any installed desktop application or web URL on your PC.
 
@@ -125,8 +147,12 @@ idlex --remove-autostart
 
 ---
 
-## Running Automated Tests
+## Building & Running Automated Tests
+Built with [Blood Lang](https://github.com/anomalyco/blood) (`v0.0.26`) and a minimal native Win32 C shim (`native/idle_win32.c`):
 ```powershell
-pytest
+.\build.ps1          # Build release binary to bin\idle-engine.exe
+.\build.ps1 -Test    # Run Blood test suite
+blood check          # Typecheck and ownership check
+blood lint           # Lint check
+blood test           # Run all 14 tests (DSP, clap FSM, YAML, Zed & PWA logic)
 ```
-All 19 unit tests cover acoustic DSP, voice keywords, app discovery, launcher idempotency, and configuration persistence.
