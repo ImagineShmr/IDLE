@@ -29,11 +29,22 @@ from idle_engine.ui.cli import TerminalHUD
 
 def print_devices() -> None:
     print("\nAvailable Audio Input Devices:")
-    devices = sd.query_devices()
+    try:
+        devices = sd.query_devices()
+        default_dev = sd.default.device
+        default_in = default_dev[0] if hasattr(default_dev, "__getitem__") else default_dev
+    except Exception as e:
+        print(f"  Unable to query audio devices: {e}\n")
+        return
+
+    found = False
     for idx, dev in enumerate(devices):
-        if dev["max_input_channels"] > 0:
-            default_marker = " (DEFAULT)" if idx == sd.default.device[0] else ""
+        if isinstance(dev, dict) and int(dev.get("max_input_channels", 0)) > 0:
+            found = True
+            default_marker = " (DEFAULT)" if idx == default_in else ""
             print(f"  [{idx:2d}] {dev['name']}{default_marker}")
+    if not found:
+        print("  (No active audio input devices found)")
     print()
 
 
@@ -42,7 +53,10 @@ def run_calibrate(config: IdleConfig) -> None:
     print("Measuring ambient background noise for 1.5 seconds. Please remain silent...")
     event_bus = EventBus()
     detector = AudioDetector(config.audio, event_bus, keywords_config=config.keywords)
-    detector._calibrate_sync()
+    if not detector._calibrate_sync():
+        print("[FAIL] No active audio input device detected. Calibration aborted.\n")
+        event_bus.stop()
+        return
     print("\nCalibration Results:")
     print(f"  Baseline Noise RMS : {detector.status.baseline_noise_rms:.4f}")
     print(f"  Peak Threshold      : {detector.status.peak_threshold:.3f}")
@@ -50,6 +64,7 @@ def run_calibrate(config: IdleConfig) -> None:
     config.audio.peak_threshold = detector.status.peak_threshold
     config.audio.crest_threshold = detector.status.crest_threshold
     config.save_to_file()
+    event_bus.stop()
     print("Saved calibration to idle_config.yaml!\n")
 
 

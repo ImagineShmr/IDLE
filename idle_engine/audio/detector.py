@@ -61,6 +61,7 @@ class AudioDetector:
         self._first_clap_time: float = 0.0
         self._last_trigger_time: float = 0.0
         self._monitor_thread: Optional[threading.Thread] = None
+        self._last_reconnect_attempt: float = 0.0
 
     def _on_voice_keyword(self, event: VoiceKeywordDetectedEvent) -> None:
         if self.status.trigger_mode == TriggerMode.CLAP_ONLY:
@@ -89,37 +90,133 @@ class AudioDetector:
                 StateChangedEvent(old_state=old_state, new_state=new_state, reason=reason)
             )
 
+    def _refresh_audio_backend(self) -> None:
+        """Re-initialize PortAudio so newly connected or late-starting audio devices become visible."""
+        try:
+            terminate = getattr(sd, "_terminate", None)
+            initialize = getattr(sd, "_initialize", None)
+            if callable(terminate) and callable(initialize):
+                terminate()
+                initialize()
+        except Exception:
+            pass
+
+    def _resolve_input_device(self) -> Optional[tuple[int, dict[str, Any]]]:
+        """Resolve a valid input device index and metadata, falling back if default is -1."""
+        candidates: list[int] = []
+
+        if self.config.device_index is not None and self.config.device_index >= 0:
+            candidates.append(self.config.device_index)
+
+        try:
+            default_dev = sd.default.device
+            default_in = default_dev[0] if hasattr(default_dev, "__getitem__") else default_dev
+            if isinstance(default_in, int) and default_in >= 0 and default_in not in candidates:
+                candidates.append(default_in)
+        except Exception:
+            pass
+
+        for dev_idx in candidates:
+            try:
+                info = sd.query_devices(dev_idx, "input")
+                if isinstance(info, dict) and int(info.get("max_input_channels", 0)) > 0:
+                    return dev_idx, dict(info)
+            except Exception:
+                continue
+
+        # Fallback: scan all devices for any available input microphone
+        try:
+            all_devices = sd.query_devices()
+            for idx, dev in enumerate(all_devices):
+                if isinstance(dev, dict) and int(dev.get("max_input_channels", 0)) > 0:
+                    return idx, dict(dev)
+        except Exception:
+            pass
+
+        return None
+
+    def _create_input_stream(
+        self, dev_idx: int, dev_info: dict[str, Any], callback: Any
+    ) -> Optional[tuple[sd.InputStream, int]]:
+        """Open and start a PortAudio InputStream, falling back to the device's default sample rate."""
+        sample_rates = [self.config.sample_rate]
+        default_sr = int(dev_info.get("default_samplerate", 0) or 0)
+        if default_sr > 0 and default_sr not in sample_rates:
+            sample_rates.append(default_sr)
+
+        for sr in sample_rates:
+            opened_stream: Optional[sd.InputStream] = None
+            try:
+                candidate = sd.InputStream(
+                    device=dev_idx,
+                    channels=1,
+                    samplerate=sr,
+                    blocksize=self.config.chunk_size,
+                    dtype="float32",
+                    callback=callback,
+                )
+                opened_stream = candidate
+                candidate.start()
+                return candidate, sr
+            except Exception:
+                if opened_stream is not None:
+                    try:
+                        opened_stream.close()
+                    except Exception:
+                        pass
+
+        return None
+
+    def _open_input_stream(self) -> bool:
+        """Attempt to resolve an audio input device and open/start the PortAudio InputStream."""
+        resolved = self._resolve_input_device()
+        if resolved is None:
+            return False
+
+        dev_idx, dev_info = resolved
+        created = self._create_input_stream(dev_idx, dev_info, self._audio_callback)
+        if created is None:
+            self._stream = None
+            return False
+
+        stream, sr = created
+        self._stream = stream
+        self.dsp.sample_rate = sr
+        self.status.input_device_name = str(dev_info.get("name", f"Device {dev_idx}"))
+        self.status.input_device_index = dev_idx
+        return True
+
     def start(self) -> None:
         if self._running:
             return
 
         self._running = True
-        device_idx = self.config.device_index
-        try:
-            device_info = sd.query_devices(device_idx, "input")
-            self.status.input_device_name = str(device_info.get("name", "Unknown"))
-            self.status.input_device_index = device_idx
-        except Exception:
-            self.status.input_device_name = "Default Microphone"
+        resolved = self._resolve_input_device()
+        if resolved is None:
+            self._refresh_audio_backend()
+            resolved = self._resolve_input_device()
 
-        if self.config.auto_calibrate:
-            self._calibrate_sync()
+        if resolved is not None:
+            dev_idx, dev_info = resolved
+            self.status.input_device_name = str(dev_info.get("name", f"Device {dev_idx}"))
+            self.status.input_device_index = dev_idx
+            if self.config.auto_calibrate:
+                self._calibrate_sync()
 
-        self._stream = sd.InputStream(
-            device=self.config.device_index,
-            channels=1,
-            samplerate=self.config.sample_rate,
-            blocksize=self.config.chunk_size,
-            dtype="float32",
-            callback=self._audio_callback,
-        )
-        if self._stream:
-            self._stream.start()
+        opened = self._open_input_stream()
+        if not opened:
+            self._refresh_audio_backend()
+            opened = self._open_input_stream()
 
-        if self._keyword_detector and self.status.trigger_mode != TriggerMode.CLAP_ONLY:
-            self._keyword_detector.start()
-
-        self._set_state(EngineState.LISTENING, "Audio stream started")
+        if opened:
+            if self._keyword_detector and self.status.trigger_mode != TriggerMode.CLAP_ONLY:
+                self._keyword_detector.start()
+            self._set_state(EngineState.LISTENING, "Audio stream started")
+        else:
+            self.status.input_device_name = "No Microphone"
+            self.status.input_device_index = None
+            self._last_reconnect_attempt = time.time()
+            self._set_state(EngineState.PAUSED, "No audio input device available; waiting for microphone")
 
         self._monitor_thread = threading.Thread(target=self._timeout_monitor, daemon=True)
         self._monitor_thread.start()
@@ -254,6 +351,7 @@ class AudioDetector:
         while self._running:
             time.sleep(0.02)
             now = time.time()
+            should_reconnect = False
             with self._lock:
                 if self.status.state == EngineState.CLAP_PENDING:
                     if now - self._first_clap_time > max_interval:
@@ -264,39 +362,69 @@ class AudioDetector:
                     cooldown_sec = self.config.cooldown_ms / 1000.0
                     if now - self._last_trigger_time >= cooldown_sec:
                         self._set_state(EngineState.LISTENING, "Cooldown period ended")
+                elif self._stream is None and now - self._last_reconnect_attempt >= 2.0:
+                    self._last_reconnect_attempt = now
+                    should_reconnect = True
+
+            if should_reconnect:
+                self._refresh_audio_backend()
+                if self._open_input_stream():
+                    if self._keyword_detector and self.status.trigger_mode != TriggerMode.CLAP_ONLY:
+                        self._keyword_detector.start()
+                    with self._lock:
+                        self._set_state(
+                            EngineState.LISTENING,
+                            f"Microphone connected: {self.status.input_device_name}",
+                        )
 
     def trigger_cooldown(self) -> None:
         with self._lock:
             self._last_trigger_time = time.time()
             self._set_state(EngineState.COOLDOWN, "Launch protocol triggered; cooldown active")
 
-    def _calibrate_sync(self, duration_sec: Optional[float] = None) -> None:
+    def _calibrate_sync(self, duration_sec: Optional[float] = None) -> bool:
         dur = duration_sec or self.config.calibration_duration_sec
+        prev_state = self.status.state
+        resolved = self._resolve_input_device()
+        if resolved is None:
+            self._refresh_audio_backend()
+            resolved = self._resolve_input_device()
+        if resolved is None:
+            return False
+
+        dev_idx, dev_info = resolved
         self._set_state(EngineState.CALIBRATING, f"Calibrating room noise for {dur:.1f}s")
         frames = []
 
         def temp_callback(indata, frames_count, time_info, status):
             frames.append(indata[:, 0].copy())
 
-        stream = sd.InputStream(
-            device=self.config.device_index,
-            channels=1,
-            samplerate=self.config.sample_rate,
-            blocksize=self.config.chunk_size,
-            dtype="float32",
-            callback=temp_callback,
-        )
-        stream.start()
-        time.sleep(dur)
-        stream.stop()
-        stream.close()
+        created = self._create_input_stream(dev_idx, dev_info, temp_callback)
+        if created is None:
+            restore_state = prev_state if self._stream is not None else EngineState.PAUSED
+            self._set_state(restore_state, "Calibration aborted: unable to open audio stream")
+            return False
+
+        stream, _ = created
+        try:
+            time.sleep(dur)
+        finally:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
 
         if frames:
-            suggested_peak, suggested_crest, suggested_rise = self.dsp.calibrate(frames)
+            suggested_peak, suggested_crest, _ = self.dsp.calibrate(frames)
             self.status.baseline_noise_rms = self.dsp.baseline_noise_rms
             self.status.peak_threshold = suggested_peak
             self.status.crest_threshold = suggested_crest
             self.config.peak_threshold = suggested_peak
             self.config.crest_threshold = suggested_crest
 
-        self._set_state(EngineState.LISTENING, "Calibration completed")
+        next_state = EngineState.LISTENING if self._stream is not None else prev_state
+        if next_state == EngineState.CALIBRATING:
+            next_state = EngineState.LISTENING
+        self._set_state(next_state, "Calibration completed")
+        return True

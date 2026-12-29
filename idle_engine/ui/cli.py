@@ -567,6 +567,11 @@ class TerminalHUD:
 
         # Live Status Panel
         state = self.detector.status.state
+        paused_label = (
+            "[bold yellow]⏸ WAITING FOR MIC[/]"
+            if self.detector.status.input_device_index is None
+            else "[dim yellow]⏸ PAUSED[/]"
+        )
         state_displays = {
             EngineState.IDLE: ("[dim]IDLE (Paused)[/]", "dim"),
             EngineState.LISTENING: ("[bold green]● LISTENING[/]", "green"),
@@ -574,7 +579,7 @@ class TerminalHUD:
             EngineState.LAUNCHING: ("[bold cyan blink]🚀 LAUNCHING WORKSPACE[/]", "cyan"),
             EngineState.COOLDOWN: ("[bold magenta]⏳ COOLDOWN (Safety guard)[/]", "magenta"),
             EngineState.CALIBRATING: ("[bold blue]⚙ CALIBRATING (Measuring room)[/]", "blue"),
-            EngineState.PAUSED: ("[dim yellow]⏸ PAUSED[/]", "yellow"),
+            EngineState.PAUSED: (paused_label, "yellow"),
         }
         state_text, border_color = state_displays.get(state, (str(state.value), "white"))
         app_summary = self._get_app_summary()
@@ -751,10 +756,12 @@ class TerminalHUD:
                 self._add_log("[bold green]App session guard reset. All apps re-armed for next trigger.[/]")
             elif ch in (b"c", b"C"):
                 self._add_log("[bold blue]Starting room noise calibration (remain quiet for 1.5s)...[/]")
-                self.detector._calibrate_sync()
-                self._add_log(
-                    f"[bold blue]Calibration completed:[/] Peak={self.detector.status.peak_threshold:.2f}, Crest={self.detector.status.crest_threshold:.1f}"
-                )
+                if self.detector._calibrate_sync():
+                    self._add_log(
+                        f"[bold blue]Calibration completed:[/] Peak={self.detector.status.peak_threshold:.2f}, Crest={self.detector.status.crest_threshold:.1f}"
+                    )
+                else:
+                    self._add_log("[bold red]Calibration skipped: No active microphone detected.[/]")
             elif ch in (b"p", b"P"):
                 if self.config.audio.pattern == ClapPattern.DOUBLE_CLAP:
                     self.config.audio.pattern = ClapPattern.SINGLE_CLAP
@@ -781,7 +788,12 @@ class TerminalHUD:
 
     def run(self) -> None:
         self.detector.start()
-        self._add_log("[bold green]I.D.L.E. Engine Online & Listening[/]")
+        if self.detector.status.state == EngineState.LISTENING:
+            self._add_log("[bold green]I.D.L.E. Engine Online & Listening[/]")
+        else:
+            self._add_log(
+                "[bold yellow]I.D.L.E. Online (No Microphone Detected - waiting for mic; [T] Test still active)[/]"
+            )
         self._add_log(
             f"Mode: [bold yellow]{self.detector.status.trigger_mode.value}[/] | Pattern: [bold cyan]{self.config.audio.pattern.value}[/] | Mic: {self.detector.status.input_device_name}"
         )
