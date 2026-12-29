@@ -1,0 +1,81 @@
+namespace idle_engine.registry
+
+pub fn resolve_missing_paths(mut apps: Vec<idle_engine.config.AppTargetConfig>) needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    for i in 0..apps.len() {
+        if apps[i].app_type is .Executable {
+            if !(std.sys.Fs.exists(apps[i].target) ?? false) {
+                if find_executable(apps[i].name, apps[i].target) is .Some(resolved) {
+                    apps[i].target = resolved
+                }
+            }
+        }
+    }
+}
+
+pub fn find_executable(name: str, fallback_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    // Prefer Zed GUI exe when resolving Zed
+    if idle_engine.config.is_zed_exe(fallback_path) || std.text.ascii_lower_str(name.trim()) == "zed" {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        let zed_gui = std.path.join_in(.Windows, local, "Programs\\Zed\\Zed.exe")
+        if (std.sys.Fs.exists(zed_gui) ?? false) {
+            return .Some(zed_gui)
+        }
+    }
+
+    if idle_engine.win32.find_in_path(fallback_path) is .Some(d) {
+        if (std.sys.Fs.exists(d) ?? false) { return .Some(d) }
+    }
+    if idle_engine.win32.find_in_path(name) is .Some(d) {
+        if (std.sys.Fs.exists(d) ?? false) { return .Some(d) }
+    }
+
+    if idle_engine.win32.reg_app_path(name) is .Some(r) {
+        if (std.sys.Fs.exists(r) ?? false) { return .Some(r) }
+    }
+    if idle_engine.win32.reg_app_path("$name.exe") is .Some(r) {
+        if (std.sys.Fs.exists(r) ?? false) { return .Some(r) }
+    }
+
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let prog_files = std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"
+    let prog_files_x86 = std.sys.Env.var("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+
+    let want_name = std.text.ascii_lower_str("$name.exe")
+    let want_base = std.text.ascii_lower_str(idle_engine.discovery.path_basename(fallback_path))
+
+    let roots: [str; 3] = [
+        std.path.join_in(.Windows, local, "Programs"),
+        prog_files,
+        prog_files_x86,
+    ]
+    for r in 0..3 {
+        if find_in_dir(roots[r], want_name, want_base, 3) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn find_in_dir(dir: str, want_a: str, want_b: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth == 0 || !(std.sys.Fs.exists(dir) ?? false) { return .None }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = std.path.join_in(.Windows, dir, e.name)
+        match e.kind {
+            .File => {
+                let fl = std.text.ascii_lower_str(e.name)
+                if fl == want_a || fl == want_b {
+                    return .Some(full)
+                }
+            },
+            .Dir => {
+                if find_in_dir(full, want_a, want_b, depth - 1) is .Some(f) {
+                    return .Some(f)
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}

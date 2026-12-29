@@ -1,0 +1,49 @@
+namespace idle_engine.autostart
+
+pub fn get_startup_dir() -> str needs { std.sys.Env } {
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let base = if !appdata.is_empty() {
+        appdata
+    } else {
+        std.path.join_in(.Windows, std.sys.Env.var("USERPROFILE") ?? ".", "AppData\\Roaming")
+    }
+    std.path.join_in(.Windows, base, "Microsoft\\Windows\\Start Menu\\Programs\\Startup")
+}
+
+pub fn get_shortcut_path() -> str needs { std.sys.Env } {
+    std.path.join_in(.Windows, get_startup_dir(), "IDLE.lnk")
+}
+
+pub fn is_autostart_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists(get_shortcut_path()) ?? false
+}
+
+pub fn enable_autostart(target_script: str = "") -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let startup_dir = get_startup_dir()
+    let _ = (try std.sys.Fs.make_dir_all(startup_dir)).is_ok()
+    let shortcut = get_shortcut_path()
+    let root = idle_engine.config.get_idle_root()
+    let target = if !target_script.is_empty() {
+        target_script
+    } else {
+        let exe = std.path.join_in(.Windows, root, "bin\\idle-engine.exe")
+        if (std.sys.Fs.exists(exe) ?? false) { exe } else { std.path.join_in(.Windows, root, "start_idle.bat") }
+    }
+    let cwd = (try std.path.parent_in(.Windows, target)).ok() ?? root
+    let rc = idle_engine.win32.Win32.lnk_create(
+        shortcut,
+        target,
+        "",
+        cwd,
+        "Intelligent Digital Launch Engine",
+    )
+    rc == 0 && (std.sys.Fs.exists(shortcut) ?? false)
+}
+
+pub fn disable_autostart() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let shortcut = get_shortcut_path()
+    if !(std.sys.Fs.exists(shortcut) ?? false) {
+        return true
+    }
+    (try std.sys.Fs.remove(shortcut)).is_ok()
+}

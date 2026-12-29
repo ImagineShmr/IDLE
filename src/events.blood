@@ -1,0 +1,65 @@
+namespace idle_engine.events
+
+pub enum Event {
+    AudioFrame {
+        metrics: idle_engine.state.AudioMetrics
+        raw_peak: f64
+    }
+    ClapDetected {
+        clap_index: u64
+        pattern: str
+        peak: f64
+        crest_factor: f64
+        timestamp_ms: u64
+    }
+    VoiceKeywordDetected {
+        keyword: str
+        confidence: f64
+        timestamp_ms: u64
+    }
+    LaunchTriggered {
+        trigger_source: str
+        timestamp_ms: u64
+    }
+    StateChanged {
+        old_state: idle_engine.state.EngineState
+        new_state: idle_engine.state.EngineState
+        reason: str
+    }
+    LaunchProgress {
+        app_name: str
+        status: str
+        index: u64
+        total: u64
+        error: Option<str>
+    }
+}
+
+/// Bounded FIFO event queue safe for cross-thread publishing without locks in hot paths.
+pub struct EventBus {
+    pub items: Vec<Event>
+    pub max_items: u64 = 1000
+}
+
+pub fn EventBus.new() -> EventBus {
+    EventBus {
+        items: Vec.with_capacity<Event>(64),
+        max_items: 1000,
+    }
+}
+
+pub fn EventBus.publish(mut bus: EventBus, move ev: Event) {
+    if bus.items.len() >= bus.max_items {
+        return
+    }
+    bus.items.push(move ev)
+}
+
+pub fn EventBus.drain(mut bus: EventBus) -> Vec<Event> {
+    let out = std.mem.take(mut bus.items)
+    out
+}
+
+pub fn EventBus.is_empty(bus: EventBus) -> bool {
+    bus.items.is_empty()
+}

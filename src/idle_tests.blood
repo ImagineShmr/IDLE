@@ -1,0 +1,287 @@
+namespace idle_engine.tests
+
+test "state enums round-trip and cycle" {
+    assert idle_engine.state.ClapPattern.from_str("DOUBLE_CLAP")? == .DoubleClap
+    assert idle_engine.state.ClapPattern.from_str("single_clap")? == .SingleClap
+    assert idle_engine.state.TriggerMode.Hybrid.next() == .VoiceOnly
+    assert idle_engine.state.TriggerMode.VoiceOnly.next() == .ClapOnly
+    assert idle_engine.state.TriggerMode.ClapOnly.next() == .Hybrid
+    assert idle_engine.state.AppType.from_str("EXECUTABLE")? == .Executable
+    assert idle_engine.state.AppType.from_str("URL")? == .Url
+    assert idle_engine.state.AppType.from_str("COMMAND")? == .Command
+}
+
+test "yaml parses PyYAML unindented sequences and round-trips config" {
+    let sample = """
+audio:
+  device_index: null
+  sample_rate: 44100
+  chunk_size: 1024
+  peak_threshold: 0.18
+  crest_threshold: 3.0
+  pattern: SINGLE_CLAP
+  auto_calibrate: false
+keywords:
+  enabled: true
+  trigger_mode: HYBRID
+  keywords:
+  - wake up
+  - let's go
+apps:
+- name: YT Music
+  target: C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe
+  app_type: EXECUTABLE
+  args:
+  - --app=https://music.youtube.com
+  - --start-maximized
+  enabled: true
+  delay_ms: 300
+  process_match: null
+  working_directory: null
+  maximize: true
+"""
+    let parsed = idle_engine.config.IdleConfig.from_yaml(sample)
+    assert parsed.audio.pattern == .SingleClap
+    assert parsed.audio.device_index is .None
+    assert parsed.keywords.keywords.len() == 2
+    assert parsed.keywords.keywords[1] == "let's go"
+    assert parsed.apps.len() == 1
+    assert parsed.apps[0].name == "YT Music"
+    assert parsed.apps[0].args.len() == 2
+    assert parsed.apps[0].args[0] == "--app=https://music.youtube.com"
+    assert parsed.apps[0].process_match is .None
+    assert parsed.apps[0].maximize
+
+    let saved = parsed.to_yaml()
+    let reloaded = idle_engine.config.IdleConfig.from_yaml(saved)
+    assert reloaded.audio.pattern == .SingleClap
+    assert reloaded.apps.len() == 1
+    assert reloaded.apps[0].name == "YT Music"
+    assert reloaded.apps[0].args[0] == "--app=https://music.youtube.com"
+}
+
+test "dsp rejects ambient noise" {
+    let dsp = idle_engine.dsp.AcousticDsp.new(44100, 1200.0, 4800.0)
+    let n: u64 = 1024
+    let sig = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let t = i.to_f64() / 44100.0
+        sig.push((0.05 * std.f64.sin(2.0 * std.f64.PI * 300.0 * t)).to_f32())
+    }
+    let m = dsp.compute_metrics(sig.view_of(), 0.18, 3.0, 2.0)
+    assert !m.is_transient
+    assert m.peak < 0.18
+}
+
+test "dsp rejects loud vocal speech formants" {
+    let dsp = idle_engine.dsp.AcousticDsp.new(44100, 1200.0, 4800.0)
+    let n: u64 = 2048
+    let sig = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let t = i.to_f64() / 44100.0
+        let v = 0.45 * std.f64.sin(2.0 * std.f64.PI * 200.0 * t)
+            + 0.30 * std.f64.sin(2.0 * std.f64.PI * 400.0 * t)
+            + 0.15 * std.f64.sin(2.0 * std.f64.PI * 800.0 * t)
+        sig.push(v.to_f32())
+    }
+    let m = dsp.compute_metrics(sig.view_of(), 0.18, 3.0, 2.0)
+    assert !m.is_transient
+    assert m.speech_ratio > 1.0
+}
+
+test "dsp detects acoustic clap impulse" {
+    let dsp = idle_engine.dsp.AcousticDsp.new(44100, 1200.0, 4800.0)
+    let n: u64 = 2048
+    let sig = Vec.filled<f32>(n, 0.0)
+    let imp_len: u64 = 661
+    for i in 0..imp_len {
+        let t = i.to_f64() / 44100.0
+        let v = 0.75 * (std.f64.sin(2.0 * std.f64.PI * 2400.0 * t)
+            + 0.6 * std.f64.sin(2.0 * std.f64.PI * 3600.0 * t))
+            * std.f64.exp(-t * 400.0)
+        sig[100 + i] = v.to_f32()
+    }
+    let m = dsp.compute_metrics(sig.view_of(), 0.18, 3.0, 2.0)
+    assert m.is_transient
+    assert m.peak >= 0.18
+    assert m.crest_factor >= 3.0
+    assert m.speech_ratio < 0.90
+}
+
+test "dsp calibration produces sensible thresholds" {
+    let dsp = idle_engine.dsp.AcousticDsp.new(44100)
+    let samples = Vec.filled<f32>(4096, 0.008)
+    let (p, c, r) = dsp.calibrate(samples.view_of())
+    assert p >= 0.16
+    assert c >= 2.5
+    assert r >= 1.8
+}
+
+test "voice sfx synthesis stays normalized" {
+    let buf = idle_engine.voice.synthesize_arc_reactor_sfx(0.25, 44100)
+    assert !buf.is_empty()
+    let max_abs: f32 = 0.0
+    for i in 0..buf.len() {
+        let a = if buf[i] < 0.0 { -buf[i] } else { buf[i] }
+        if a > max_abs { max_abs = a }
+    }
+    assert max_abs > 0.0
+    assert max_abs <= 1.001
+}
+
+test "detector double clap and single clap fsm" {
+    let bus = idle_engine.events.EventBus.new()
+    let cfg = idle_engine.config.AudioConfig {
+        pattern: .DoubleClap,
+        min_clap_interval_ms: 100,
+        max_clap_interval_ms: 800,
+    }
+    let det = idle_engine.detector.AudioDetector.new(cfg, idle_engine.config.VoiceKeywordConfig {})
+    det.status.state = .Listening
+
+    det.handle_transient(0.8, 5.0, 1000, mut bus)
+    assert det.status.state == .ClapPending
+
+    // Too soon (50ms) ignored
+    det.handle_transient(0.8, 5.0, 1050, mut bus)
+    assert det.status.state == .ClapPending
+
+    // Valid second clap (300ms) triggers launch
+    det.handle_transient(0.8, 5.0, 1300, mut bus)
+    assert det.status.state == .Launching
+    let events = bus.drain()
+    let launches: u64 = 0
+    for i in 0..events.len() {
+        if events[i] is .LaunchTriggered { .. } { launches += 1 }
+    }
+    assert launches == 1
+
+    // Single clap triggers immediately
+    let cfg2 = idle_engine.config.AudioConfig { pattern: .SingleClap }
+    let det2 = idle_engine.detector.AudioDetector.new(cfg2, idle_engine.config.VoiceKeywordConfig {})
+    det2.status.state = .Listening
+    det2.handle_transient(0.8, 5.0, 2000, mut bus)
+    assert det2.status.state == .Launching
+}
+
+test "zed launch strips IDLE repo path and preserves explicit other repo" {
+    let root = "C:\\ProjectDevelopment\\IDLE"
+    let zed = "C:\\Users\\test\\AppData\\Local\\Programs\\Zed\\Zed.exe"
+    let dirty_args: [str; 1] = ["c:/projectdevelopment/idle/"]
+    let (ca, cw) = idle_engine.executor.sanitize_zed_launch(zed, dirty_args, .Some(root.clone()), root)
+    assert ca.is_empty()
+    assert cw is .None
+
+    let other_args: [str; 1] = ["C:\\Projects\\MyOtherRepo"]
+    let (oa, ow) = idle_engine.executor.sanitize_zed_launch(zed, other_args, .Some("C:\\Projects\\MyOtherRepo"), root)
+    assert oa.len() == 1
+    assert oa[0] == "C:\\Projects\\MyOtherRepo"
+    assert ow is .Some("C:\\Projects\\MyOtherRepo")
+
+    let old_zed_cfg = idle_engine.config.AppTargetConfig {
+        name: "Zed",
+        target: zed,
+        args: ["C:\\ProjectDevelopment\\IDLE"],
+        working_directory: .Some("C:\\ProjectDevelopment\\IDLE"),
+    }
+    let (_, plan_args, plan_wd, is_pwa, _) = idle_engine.executor.resolve_launch_plan(old_zed_cfg, [], root)
+    assert !is_pwa
+    assert plan_args.is_empty()
+    assert plan_wd is .None
+}
+
+test "split_win_args preserves quoted Firefox PWA flags" {
+    let raw = "\"-taskbar-tab\" \"82658b54-3bcf\" \"-new-window\" \"https://music.youtube.com/?source=pwa\" \"-profile\" \"C:\\Users\\My Name\\Firefox\""
+    let args = idle_engine.win32.split_win_args(raw)
+    assert args.len() == 6
+    assert args[0] == "-taskbar-tab"
+    assert args[1] == "82658b54-3bcf"
+    assert args[3] == "https://music.youtube.com/?source=pwa"
+    assert args[5] == "C:\\Users\\My Name\\Firefox"
+}
+
+test "pwa matching and launch upgrade prefer installed Chrome PWA over generic --app=" {
+    let pwas: [idle_engine.discovery.InstalledPwa; 2] = [
+        idle_engine.discovery.InstalledPwa {
+            name: "YouTube Music",
+            browser: "chrome",
+            target: "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+            args: ["--profile-directory=Default", "--app-id=cinhimbnkkaeohfgghhklpknlkffjgod"],
+            working_dir: "C:\\Program Files\\Google\\Chrome\\Application",
+            app_id: "cinhimbnkkaeohfgghhklpknlkffjgod",
+            url: "https://music.youtube.com/?source=pwa",
+            priority: 1,
+        },
+        idle_engine.discovery.InstalledPwa {
+            name: "YouTube Music",
+            browser: "firefox",
+            target: "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+            args: ["-taskbar-tab", "82658b54-3bcf", "-new-window", "https://music.youtube.com/?source=pwa"],
+            working_dir: "C:\\Program Files\\Mozilla Firefox",
+            app_id: "82658b54-3bcf",
+            url: "https://music.youtube.com/?source=pwa",
+            priority: 4,
+        },
+    ]
+
+    let legacy_cfg = idle_engine.config.AppTargetConfig {
+        name: "YT Music",
+        target: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        app_type: .Executable,
+        args: ["--app=https://music.youtube.com", "--start-maximized"],
+        process_match: .None,
+    }
+    let (tgt, args, _, is_pwa, _) = idle_engine.executor.resolve_launch_plan(legacy_cfg, pwas, "C:\\ProjectDevelopment\\IDLE")
+    assert is_pwa
+    assert tgt.ends_with("chrome_proxy.exe")
+    assert args.contains("--app-id=cinhimbnkkaeohfgghhklpknlkffjgod")
+
+    let url_cfg = idle_engine.config.AppTargetConfig {
+        name: "Music",
+        target: "https://music.youtube.com",
+        app_type: .Url,
+    }
+    let (utgt, uargs, _, u_is_pwa, _) = idle_engine.executor.resolve_launch_plan(url_cfg, pwas, "C:\\ProjectDevelopment\\IDLE")
+    assert u_is_pwa
+    assert utgt.ends_with("chrome_proxy.exe")
+    assert uargs.contains("--app-id=cinhimbnkkaeohfgghhklpknlkffjgod")
+
+    let ff_pref = idle_engine.discovery.match_pwa(pwas, "YT Music", "https://music.youtube.com", "firefox.exe")
+    assert ff_pref is .Some(p) && p.browser == "firefox"
+}
+
+test "resolve_process_match skips proxy and firefox taskbar-tab PWAs" {
+    assert idle_engine.discovery.resolve_process_match("C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe", ["--app-id=abc"]) is .None
+    assert idle_engine.discovery.resolve_process_match("C:\\Program Files\\Mozilla Firefox\\firefox.exe", ["-taskbar-tab", "guid"]) is .None
+    assert idle_engine.discovery.resolve_process_match("C:\\Users\\x\\AppData\\Local\\Programs\\Zed\\Zed.exe", []) is .Some("Zed.exe")
+}
+
+test "cli script generators point directly to native idle-engine.exe" {
+    let root = "C:\\ProjectDevelopment\\IDLE"
+    let cmd = idle_engine.cli_installer.generate_cmd_script(root)
+    assert cmd.contains("idle-engine.exe")
+    assert !cmd.contains("python.exe")
+
+    let bash = idle_engine.cli_installer.generate_bash_script(root)
+    assert bash.contains("idle-engine.exe")
+    assert !bash.contains("python.exe")
+
+    let ps = idle_engine.cli_installer.generate_ps_profile_block(root)
+    assert ps.contains("idle-engine.exe")
+    assert !ps.contains("python.exe")
+}
+
+test "live windows discovers installed YouTube Music PWA and resolves idle root" {
+    provide { std.sys.Host, idle_engine.win32.Win32 } {
+        let root = idle_engine.config.get_idle_root()
+        assert !root.is_empty()
+        let pwas = idle_engine.discovery.scan_installed_pwas()
+        let found_yt = false
+        for i in 0..pwas.len() {
+            if std.text.ascii_lower_str(pwas[i].name).contains("youtube music") {
+                found_yt = true
+            }
+        }
+        assert found_yt
+    }
+}

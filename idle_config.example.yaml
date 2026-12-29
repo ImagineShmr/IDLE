@@ -41,14 +41,13 @@ apps:
   working_directory: C:\MyProject
   maximize: true
 - name: Zed
-  target: C:\Users\<Username>\AppData\Local\Programs\Zed\bin\Zed.exe
+  target: C:\Users\<Username>\AppData\Local\Programs\Zed\Zed.exe
   app_type: EXECUTABLE
-  args:
-  - C:\MyProject
+  args: []
   enabled: true
   delay_ms: 200
   process_match: Zed.exe
-  working_directory: C:\MyProject
+  working_directory: null
   maximize: true
 - name: Firefox
   target: C:\Program Files\Mozilla Firefox\firefox.exe

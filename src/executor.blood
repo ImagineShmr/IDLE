@@ -1,0 +1,424 @@
+namespace idle_engine.executor
+
+@derive(std.Json)
+priv struct SessionData {
+    boot_time: u64 = 0
+    updated_at: u64 = 0
+    launched_apps: Vec<str> = []
+}
+
+pub struct LaunchResult {
+    pub app_name: str
+    pub success: bool
+    pub message: str
+}
+
+pub struct LaunchExecutor {
+    pub apps: Vec<idle_engine.config.AppTargetConfig>
+    pub launched_apps: Vec<str>
+    priv cached_pwas: Option<Vec<idle_engine.discovery.InstalledPwa>> = .None
+    priv session_path: str
+}
+
+pub fn session_file_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "."
+    std.path.join_in(.Windows, home, ".idle_session.json")
+}
+
+pub fn LaunchExecutor.new(move apps: Vec<idle_engine.config.AppTargetConfig>) -> LaunchExecutor needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let path = session_file_path()
+    let launched = load_session_apps(path)
+    LaunchExecutor {
+        apps: move apps,
+        launched_apps: move launched,
+        cached_pwas: .None,
+        session_path: path,
+    }
+}
+
+priv fn load_session_apps(path: str) -> Vec<str> needs { std.sys.Fs, idle_engine.win32.Win32 } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return []
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return [] }
+    let data = try { std.json.decode<SessionData>(text)? } catch { std.json.Bad { .. } => SessionData {} }
+    let cur_boot = idle_engine.win32.Win32.boot_time_sec()
+    // Allow 10s drift between psutil.boot_time() and GetTickCount64 computation
+    let diff = if data.boot_time > cur_boot { data.boot_time - cur_boot } else { cur_boot - data.boot_time }
+    if data.boot_time > 0 && diff <= 10 {
+        return data.launched_apps
+    }
+    []
+}
+
+priv fn LaunchExecutor.save_session(exec: LaunchExecutor) needs { std.sys.Fs, idle_engine.win32.Win32 } {
+    let data = SessionData {
+        boot_time: idle_engine.win32.Win32.boot_time_sec(),
+        updated_at: idle_engine.win32.Win32.unix_ms() / 1000,
+        launched_apps: exec.launched_apps.clone(),
+    }
+    let encoded = std.json.encode<SessionData>(data)
+    let _ = (try std.sys.write_text(exec.session_path, encoded)).is_ok()
+}
+
+priv fn LaunchExecutor.mark_launched(mut exec: LaunchExecutor, name: str) needs { std.sys.Fs, idle_engine.win32.Win32 } {
+    if !exec.launched_apps.contains(name) {
+        exec.launched_apps.push(name.clone())
+    }
+    exec.save_session()
+}
+
+priv fn LaunchExecutor.unmark_launched(mut exec: LaunchExecutor, name: str) {
+    let kept: Vec<str> = [x.clone() for x in exec.launched_apps if x != name]
+    exec.launched_apps = move kept
+}
+
+pub fn LaunchExecutor.reset_session(mut exec: LaunchExecutor) needs { std.sys.Fs, idle_engine.win32.Win32 } {
+    exec.launched_apps.clear()
+    exec.save_session()
+}
+
+pub fn LaunchExecutor.is_launched_in_session(exec: LaunchExecutor, name: str) -> bool {
+    exec.launched_apps.contains(name)
+}
+
+priv fn LaunchExecutor.get_pwas(mut exec: LaunchExecutor) -> Vec<idle_engine.discovery.InstalledPwa> needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    if exec.cached_pwas is .Some(ref_pwas) {
+        return ref_pwas.clone()
+    }
+    let scanned = idle_engine.discovery.scan_installed_pwas()
+    let copy = scanned.clone()
+    exec.cached_pwas = .Some(move scanned)
+    copy
+}
+
+pub fn LaunchExecutor.refresh_pwa_cache(mut exec: LaunchExecutor) {
+    exec.cached_pwas = .None
+}
+
+pub fn is_process_running(process_match: str) -> bool needs { idle_engine.win32.Win32 } {
+    let m = std.text.ascii_lower_str(process_match.trim())
+    if m.is_empty() { return false }
+    let exe = if m.ends_with(".exe") { m } else { "$m.exe" }
+    idle_engine.win32.Win32.proc_is_running(exe) != 0
+}
+
+pub fn build_pwa_keywords(app_name: str, target_url: str) -> str {
+    let kws: Vec<str> = []
+    if !app_name.trim().is_empty() {
+        let n = std.text.ascii_lower_str(app_name.trim())
+        if !kws.contains(n) { kws.push(n.clone()) }
+        let norm = idle_engine.discovery.normalize_pwa_name(app_name)
+        if !norm.is_empty() && !kws.contains(norm) { kws.push(norm.clone()) }
+        if norm.contains("youtube music") && !kws.contains("youtube music") {
+            kws.push("youtube music")
+        }
+    }
+    if !target_url.trim().is_empty() && kws.is_empty() {
+        let host = idle_engine.discovery.extract_url_host(target_url)
+        let parts = host.split(".")
+        if parts.len() >= 2 {
+            let main = parts[parts.len() - 2].trim()
+            if main.len() >= 3 && !kws.contains(main) {
+                kws.push(main.clone())
+            }
+        }
+    }
+    std.text.join(kws, "|")
+}
+
+/// Sanitizes launch arguments for Zed so IDLE never passes its own repo directory,
+/// which would overwrite Zed's "This Window" session due to `cli_default_open_behavior`.
+pub fn sanitize_zed_launch(
+    target: str,
+    args: [str],
+    working_dir: Option<str>,
+    idle_root: str,
+) -> (Vec<str>, Option<str>) {
+    if !idle_engine.config.is_zed_exe(target) {
+        return (args.to_vec(), working_dir.clone())
+    }
+    let root_key = idle_engine.config.normalize_path_key(idle_root)
+    let cleaned_args: Vec<str> = []
+    for i in 0..args.len() {
+        let a_key = idle_engine.config.normalize_path_key(args[i])
+        if a_key == root_key || a_key == "." || a_key == "./" {
+            continue
+        }
+        cleaned_args.push(args[i].clone())
+    }
+    let cleaned_wd: Option<str> = match working_dir {
+        .Some(wd) => {
+            if idle_engine.config.normalize_path_key(wd) == root_key {
+                .None
+            } else {
+                .Some(wd.clone())
+            }
+        },
+        .None => .None,
+    }
+    (move cleaned_args, cleaned_wd)
+}
+
+/// Resolves the exact target/args/cwd to launch, upgrading generic URL or `chrome.exe --app=<url>`
+/// entries to an already-installed PWA shortcut when one exists (Chrome, Edge, Brave, or Firefox).
+pub fn resolve_launch_plan(
+    app: idle_engine.config.AppTargetConfig,
+    pwas: [idle_engine.discovery.InstalledPwa],
+    idle_root: str,
+) -> (str, Vec<str>, Option<str>, bool, str) {
+    let is_url_app = app.app_type is .Url
+    let pwa_url = if is_url_app {
+        app.target.clone()
+    } else {
+        idle_engine.discovery.extract_pwa_url(app.args.view_of())
+    }
+    let existing_app_id = idle_engine.discovery.extract_pwa_app_id(app.args.view_of())
+
+    // Case 1: App already points directly at an installed PWA (--app-id= or -taskbar-tab)
+    if existing_app_id is .Some(_) {
+        let kw = build_pwa_keywords(app.name, pwa_url)
+        return (app.target.clone(), app.args.clone(), app.working_directory.clone(), true, kw)
+    }
+
+    // Case 2: Generic URL or browser --app=<url> -> upgrade to installed PWA if available!
+    if is_url_app || !pwa_url.is_empty() {
+        let hint = if is_url_app { "" } else { app.target }
+        if idle_engine.discovery.match_pwa(pwas, app.name, pwa_url, hint) is .Some(pwa) {
+            let eff_url = if pwa.url.is_empty() { pwa_url } else { pwa.url }
+            let kw = build_pwa_keywords(pwa.name, eff_url)
+            let wd: Option<str> = if pwa.working_dir.is_empty() { .None } else { .Some(pwa.working_dir) }
+            return (pwa.target, pwa.args, wd, true, kw)
+        }
+        // No installed PWA found; keep original target/args
+        let kw = build_pwa_keywords(app.name, pwa_url)
+        return (app.target.clone(), app.args.clone(), app.working_directory.clone(), !pwa_url.is_empty(), kw)
+    }
+
+    // Case 3: Zed safeguard — strip IDLE repo path so "This Window" is preserved!
+    if idle_engine.config.is_zed_exe(app.target) {
+        let (sa, sw) = sanitize_zed_launch(app.target, app.args.view_of(), app.working_directory, idle_root)
+        return (app.target.clone(), move sa, sw, false, "")
+    }
+
+    (app.target.clone(), app.args.clone(), app.working_directory.clone(), false, "")
+}
+
+pub fn LaunchExecutor.is_pwa_running(
+    mut exec: LaunchExecutor,
+    target_url: str,
+    app_name: str,
+    explicit_app_id: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let browser_csv = "chrome.exe,msedge.exe,brave.exe,firefox.exe,chrome_proxy.exe,msedge_proxy.exe"
+    let keywords = build_pwa_keywords(app_name, target_url)
+    if !keywords.is_empty() {
+        if idle_engine.win32.Win32.window_has_matching_title(browser_csv, keywords, 0) != 0 {
+            return true
+        }
+    }
+
+    let needles: Vec<str> = []
+    if explicit_app_id is .Some(id) {
+        if !id.is_empty() {
+            needles.push(std.text.ascii_lower_str(id))
+        }
+    } else {
+        let pwas = exec.get_pwas()
+        if idle_engine.discovery.match_pwa(pwas.view_of(), app_name, target_url) is .Some(pwa) {
+            if !pwa.app_id.is_empty() {
+                needles.push(std.text.ascii_lower_str(pwa.app_id))
+            }
+        }
+    }
+    if !target_url.is_empty() {
+        let clean = std.text.ascii_lower_str(target_url)
+        if clean.starts_with("https://") { clean = clean[8..clean.len()].clone() }
+        else if clean.starts_with("http://") { clean = clean[7..clean.len()].clone() }
+        while clean.ends_with("/") { clean = clean[0..(clean.len() - 1)].clone() }
+        if !clean.is_empty() {
+            needles.push(clean)
+        }
+    }
+
+    if !needles.is_empty() {
+        let needle_pipe = std.text.join(needles, "|")
+        if idle_engine.win32.Win32.proc_any_cmdline_matches(browser_csv, needle_pipe) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn LaunchExecutor.is_app_running(mut exec: LaunchExecutor, app: idle_engine.config.AppTargetConfig) -> bool needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    if !app.enabled { return false }
+
+    // 1. Standalone process match (Antigravity.exe, Zed.exe, firefox.exe, Figma.exe, etc.)
+    if app.process_match is .Some(pm) {
+        if !pm.trim().is_empty() {
+            return is_process_running(pm)
+        }
+    }
+
+    // 2. Installed or --app= PWA detection
+    let pwa_url = idle_engine.discovery.extract_pwa_url(app.args.view_of())
+    let pwa_id = idle_engine.discovery.extract_pwa_app_id(app.args.view_of())
+    let target_lower = std.text.ascii_lower_str(app.target)
+
+    if !pwa_url.is_empty() || pwa_id is .Some(_) {
+        if exec.is_pwa_running(pwa_url, app.name, pwa_id) {
+            return true
+        }
+        let browser_proc = if target_lower.contains("chrome") { "chrome.exe" }
+            else if target_lower.contains("msedge") { "msedge.exe" }
+            else if target_lower.contains("brave") { "brave.exe" }
+            else if target_lower.contains("firefox") { "firefox.exe" }
+            else { "" }
+        if !browser_proc.is_empty() && !is_process_running(browser_proc) {
+            exec.unmark_launched(app.name)
+            exec.save_session()
+            return false
+        }
+        return exec.is_launched_in_session(app.name)
+    }
+
+    // 3. Regular browser window detection
+    if target_lower.contains("chrome.exe") || target_lower.contains("msedge.exe") || target_lower.contains("brave.exe") {
+        let browser_proc = if target_lower.contains("chrome.exe") { "chrome.exe" }
+            else if target_lower.contains("msedge.exe") { "msedge.exe" }
+            else { "brave.exe" }
+        if !is_process_running(browser_proc) {
+            exec.unmark_launched(app.name)
+            exec.save_session()
+            return false
+        }
+        if idle_engine.win32.Win32.window_has_matching_title(browser_proc, "", 1) != 0 {
+            return true
+        }
+        return exec.is_launched_in_session(app.name)
+    }
+
+    exec.is_launched_in_session(app.name)
+}
+
+pub fn LaunchExecutor.launch_app(
+    mut exec: LaunchExecutor,
+    app: idle_engine.config.AppTargetConfig,
+    force: bool = false,
+) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    if !app.enabled {
+        return (false, "Disabled")
+    }
+
+    if !force && exec.is_app_running(app) {
+        exec.mark_launched(app.name)
+        if app.process_match is .Some(pm) {
+            if is_process_running(pm) {
+                return (true, "Already running")
+            }
+        }
+        return (true, "Already active (session protected)")
+    }
+
+    exec.unmark_launched(app.name)
+    let idle_root = idle_engine.config.get_idle_root()
+    let (resolved_target, resolved_args, resolved_wd, is_pwa, pwa_keywords) = {
+        let pwas = exec.get_pwas()
+        resolve_launch_plan(app, pwas.view_of(), idle_root)
+    }
+
+    // Note: an AppType.Url that resolved to an installed PWA becomes a native executable launch!
+    let launch_as_url = (app.app_type is .Url) && resolved_target == app.target
+    if launch_as_url {
+        let rc = idle_engine.win32.Win32.open_url(resolved_target)
+        if rc == 0 {
+            exec.mark_launched(app.name)
+            return (true, "Opened URL")
+        }
+        return (false, "Failed to open URL: $resolved_target")
+    }
+
+    if app.app_type is .Command {
+        let wd = match resolved_wd {
+            .Some(w) => if (std.sys.Fs.exists(w) ?? false) { w } else { "" },
+            .None => "",
+        }
+        let rc = idle_engine.win32.Win32.launch_shell_cmd(resolved_target, wd)
+        if rc == 0 {
+            exec.mark_launched(app.name)
+            return (true, "Executed")
+        }
+        return (false, "Failed to execute command")
+    }
+
+    // Executable (including installed PWAs and sanitized Zed)
+    if !(std.sys.Fs.exists(resolved_target) ?? false) {
+        return (false, "Target not found: $resolved_target")
+    }
+
+    let final_args = resolved_args.clone()
+    let t_lower = std.text.ascii_lower_str(resolved_target)
+    if app.maximize {
+        if (t_lower.contains("chrome.exe") || t_lower.contains("msedge.exe")) && !is_pwa {
+            if !final_args.contains("--start-maximized") && !final_args.contains("--start-fullscreen") {
+                final_args.push("--start-maximized")
+            }
+        } else if t_lower.contains("firefox.exe") && !is_pwa {
+            if !final_args.contains("-maximized") && !final_args.contains("-start-maximized") {
+                final_args.push("-maximized")
+            }
+        }
+    }
+
+    let cmdline = idle_engine.win32.build_cmdline(resolved_target, final_args.view_of())
+    let cwd = match resolved_wd {
+        .Some(w) => if (std.sys.Fs.exists(w) ?? false) { w } else { "" },
+        .None => "",
+    }
+    let pid: u32 = 0
+    let max_flag: i32 = if app.maximize { 1 } else { 0 }
+    let rc = idle_engine.win32.Win32.launch_process(resolved_target, cmdline, cwd, max_flag, mut pid)
+    if rc != 0 {
+        return (false, "Launch failed: $resolved_target")
+    }
+
+    if app.maximize {
+        if is_pwa && !pwa_keywords.is_empty() {
+            // Proxy launchers (chrome_proxy.exe) exit immediately after handing off to chrome.exe,
+            // so maximize by matching the standalone PWA window title.
+            let browser_csv = "chrome.exe,msedge.exe,brave.exe,firefox.exe"
+            idle_engine.win32.Win32.maximize_title_windows(browser_csv, pwa_keywords, 16, 250)
+        } else if pid > 0 {
+            idle_engine.win32.Win32.maximize_pid_windows(pid, 10, 250)
+        }
+    }
+
+    exec.mark_launched(app.name)
+    if is_pwa {
+        return (true, "Launched PWA")
+    }
+    (true, "Launched")
+}
+
+pub fn LaunchExecutor.launch_all(
+    mut exec: LaunchExecutor,
+    force: bool = false,
+) -> Vec<LaunchResult> needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    if force {
+        exec.reset_session()
+    }
+    let enabled: Vec<idle_engine.config.AppTargetConfig> = [a.clone() for a in exec.apps if a.enabled]
+    let results: Vec<LaunchResult> = []
+    let total = enabled.len()
+    for i in 0..total {
+        let app = enabled[i]
+        let (ok, msg) = exec.launch_app(app, force)
+        let launched = msg == "Launched" || msg == "Launched PWA"
+        results.push(LaunchResult { app_name: app.name.clone(), success: ok, message: msg })
+        if app.delay_ms > 0 && i + 1 < total && launched {
+            idle_engine.win32.Win32.sleep_ms(app.delay_ms.to_u32())
+        }
+    }
+    results
+}

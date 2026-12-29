@@ -1,0 +1,93 @@
+namespace idle_engine.voice_keyword
+
+pub struct VoiceKeywordMatch {
+    pub keyword: str
+    pub confidence: f64
+    pub timestamp_ms: u64
+}
+
+pub struct VoiceKeywordDetector {
+    pub keywords: Vec<str>
+    pub min_confidence: f64 = 0.50
+    pub enabled: bool = true
+    pub running: bool = false
+    priv proc_handle: u64 = 0
+}
+
+pub fn VoiceKeywordDetector.new(
+    move keywords: Vec<str>,
+    min_confidence: f64 = 0.50,
+    enabled: bool = true,
+) -> VoiceKeywordDetector {
+    let kws: Vec<str> = if keywords.is_empty() {
+        ["wake up", "les gro", "lets go", "let's go"]
+    } else {
+        move keywords
+    }
+    VoiceKeywordDetector {
+        keywords: move kws,
+        min_confidence: min_confidence,
+        enabled: enabled,
+        running: false,
+        proc_handle: 0,
+    }
+}
+
+pub fn VoiceKeywordDetector.start(mut det: VoiceKeywordDetector) needs { idle_engine.win32.Win32 } {
+    if det.running || !det.enabled { return }
+    let escaped: Vec<str> = []
+    for i in 0..det.keywords.len() {
+        let k = det.keywords[i].replace("`", "``").replace("\"", "`\"")
+        escaped.push("\"$k\"")
+    }
+    let kw_array = "@(${std.text.join(escaped, ", ")})"
+
+    let ps_script = "Add-Type -AssemblyName System.Speech; $$culture = New-Object System.Globalization.CultureInfo('en-US'); $$engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine($$culture); $$choices = New-Object System.Speech.Recognition.Choices; $$choices.Add([string[]]$kw_array); $$gb = New-Object System.Speech.Recognition.GrammarBuilder($$choices); $$grammar = New-Object System.Speech.Recognition.Grammar($$gb); $$engine.LoadGrammar($$grammar); try { $$engine.SetInputToDefaultAudioDevice(); Register-ObjectEvent -InputObject $$engine -EventName SpeechRecognized -Action { $$r = $$Event.SourceEventArgs.Result; [Console]::WriteLine('KEYWORD|' + $$r.Text + '|' + $$r.Confidence) } | Out-Null; $$engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple); [Console]::WriteLine('READY'); } catch { [Console]::WriteLine('NO_AUDIO_INPUT: ' + $$_.Exception.Message); } while ($$true) { Start-Sleep -Milliseconds 200 }"
+    let cmd = "powershell.exe -NoProfile -Command ${idle_engine.win32.quote_win_arg(ps_script)}"
+    let h = idle_engine.win32.Win32.spawn_pipe(cmd)
+    if h != 0 {
+        det.proc_handle = h
+        det.running = true
+    }
+}
+
+pub fn VoiceKeywordDetector.poll(mut det: VoiceKeywordDetector) -> Vec<VoiceKeywordMatch> needs { idle_engine.win32.Win32 } {
+    let matches: Vec<VoiceKeywordMatch> = []
+    if !det.running || det.proc_handle == 0 {
+        return matches
+    }
+    loop (iters: u64 = 0) {
+        if iters >= 16 { break }
+        let .Some(line) = idle_engine.win32.pipe_read_line_str(det.proc_handle) else {
+            // Pipe closed
+            det.stop()
+            break
+        }
+        if line.is_empty() { break }
+        let trimmed = line.trim()
+        if trimmed.starts_with("KEYWORD|") {
+            let parts = trimmed.split("|")
+            if parts.len() >= 3 {
+                let matched = std.text.ascii_lower_str(parts[1].trim())
+                let conf = (try std.num.parse_f64(parts[2].trim())).ok() ?? 0.50
+                if conf >= det.min_confidence {
+                    matches.push(VoiceKeywordMatch {
+                        keyword: matched,
+                        confidence: conf,
+                        timestamp_ms: idle_engine.win32.Win32.now_ms(),
+                    })
+                }
+            }
+        }
+        continue(iters + 1)
+    }
+    matches
+}
+
+pub fn VoiceKeywordDetector.stop(mut det: VoiceKeywordDetector) needs { idle_engine.win32.Win32 } {
+    det.running = false
+    if det.proc_handle != 0 {
+        idle_engine.win32.Win32.pipe_close(det.proc_handle)
+        det.proc_handle = 0
+    }
+}

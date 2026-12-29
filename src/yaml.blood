@@ -1,0 +1,429 @@
+namespace idle_engine.yaml
+
+// Minimal YAML parser/emitter tailored to idle_config.yaml:
+// supports nested mappings (2-space indent), block sequences (`- item` and `- key: val`),
+// single/double-quoted strings, booleans, null/~, ints, floats, and comments.
+
+pub enum YamlVal {
+    Null
+    Bool(bool)
+    Str(str)
+    Seq(Vec<YamlVal>)
+    Map(Vec<(str, YamlVal)>)
+}
+
+pub fn YamlVal.get_view(v: YamlVal, key: str) -> Option<view YamlVal> {
+    match v {
+        .Map(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].0 == key {
+                    return .Some(entries[i].1)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn YamlVal.as_str(v: YamlVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Bool(b) => if b { .Some("true") } else { .Some("false") },
+        _ => .None,
+    }
+}
+
+pub fn YamlVal.as_bool(v: YamlVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Str(s) => {
+            let l = std.text.ascii_lower_str(s.trim())
+            if l == "true" || l == "yes" { .Some(true) }
+            else if l == "false" || l == "no" { .Some(false) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn YamlVal.as_i64(v: YamlVal) -> Option<i64> {
+    match v {
+        .Str(s) => (try std.num.parse_i64(s.trim())).ok(),
+        _ => .None,
+    }
+}
+
+pub fn YamlVal.as_u64(v: YamlVal) -> Option<u64> {
+    match v {
+        .Str(s) => (try std.num.parse_u64(s.trim())).ok(),
+        _ => .None,
+    }
+}
+
+pub fn YamlVal.as_f64(v: YamlVal) -> Option<f64> {
+    match v {
+        .Str(s) => (try std.num.parse_f64(s.trim())).ok(),
+        _ => .None,
+    }
+}
+
+pub fn YamlVal.as_seq_view(v: YamlVal) -> Option<view Vec<YamlVal>> {
+    match v {
+        .Seq(items) => .Some(items),
+        _ => .None,
+    }
+}
+
+priv struct YamlLine {
+    indent: u64
+    text: str
+}
+
+priv fn count_indent(line: str) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= line.len() { break i }
+        if line.byte(i) != ' ' { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn strip_comment(raw: str) -> str {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    loop (i: u64 = 0) {
+        if i >= raw.len() { break raw.clone() }
+        let c: u8 = raw.byte(i)
+        if escaped {
+            escaped = false
+            continue(i + 1)
+        }
+        if in_double {
+            if c == '\\' { escaped = true }
+            else if c == '"' { in_double = false }
+            continue(i + 1)
+        }
+        if in_single {
+            if c == '\'' { in_single = false }
+            continue(i + 1)
+        }
+        if c == '"' { in_double = true }
+        else if c == '\'' { in_single = true }
+        else if c == '#' && (i == 0 || raw.byte(i - 1) == ' ' || raw.byte(i - 1) == '\t') {
+            break raw[0..i].clone()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn tokenize_lines(src: str) -> Vec<YamlLine> {
+    let out: Vec<YamlLine> = []
+    let raw_lines = src.lines()
+    for i in 0..raw_lines.len() {
+        let cleaned_cr = raw_lines[i].replace("\r", "")
+        let no_comment = strip_comment(cleaned_cr)
+        let trimmed = no_comment.trim()
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            continue
+        }
+        let indent = count_indent(no_comment)
+        out.push(YamlLine { indent: indent, text: trimmed.clone() })
+    }
+    out
+}
+
+priv fn unquote_scalar(raw: str) -> YamlVal {
+    let t = raw.trim()
+    if t.is_empty() || t == "null" || t == "~" || t == "Null" || t == "NULL" {
+        return .Null
+    }
+    if t == "true" || t == "True" || t == "TRUE" {
+        return .Bool(true)
+    }
+    if t == "false" || t == "False" || t == "FALSE" {
+        return .Bool(false)
+    }
+    if t == "[]" {
+        return .Seq([])
+    }
+    if t == "{}" {
+        return .Map([])
+    }
+    if t.len() >= 2 && t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'' {
+        let inner = t[1..(t.len() - 1)].clone().replace("''", "'")
+        return .Str(inner)
+    }
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        let b = std.bytes.Bytes.new()
+        let n = t.len() - 1
+        loop (i: u64 = 1) {
+            if i >= n { break }
+            let c: u8 = t.byte(i)
+            if c == '\\' && i + 1 < n {
+                let next: u8 = t.byte(i + 1)
+                match next {
+                    'n' => b.push_byte('\n'),
+                    'r' => b.push_byte('\r'),
+                    't' => b.push_byte('\t'),
+                    '\\' => b.push_byte('\\'),
+                    '"' => b.push_byte('"'),
+                    _ => {
+                        b.push_byte('\\')
+                        b.push_byte(next)
+                    },
+                }
+                continue(i + 2)
+            }
+            b.push_byte(c)
+            continue(i + 1)
+        }
+        let s = b.to_str() ?? t[1..(t.len() - 1)].clone()
+        return .Str(s)
+    }
+    // Inline flow list of simple values: ["a", "b"]
+    if t.len() >= 2 && t.byte(0) == '[' && t.byte(t.len() - 1) == ']' {
+        let inner = t[1..(t.len() - 1)].trim()
+        if inner.is_empty() { return .Seq([]) }
+        let parts = split_flow_items(inner)
+        let seq: Vec<YamlVal> = []
+        for i in 0..parts.len() {
+            seq.push(unquote_scalar(parts[i]))
+        }
+        return .Seq(move seq)
+    }
+    .Str(t.clone())
+}
+
+priv fn split_flow_items(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if c == '\\' { escaped = true }
+            else if c == '"' { in_double = false }
+            continue
+        }
+        if in_single {
+            if c == '\'' { in_single = false }
+            continue
+        }
+        if c == '"' { in_double = true }
+        else if c == '\'' { in_single = true }
+        else if c == ',' {
+            out.push(s[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    if start <= s.len() {
+        let tail = s[start..s.len()].trim()
+        if !tail.is_empty() {
+            out.push(tail.clone())
+        }
+    }
+    out
+}
+
+priv fn find_kv_colon(text: str) -> Option<u64> {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if c == '\\' { escaped = true }
+            else if c == '"' { in_double = false }
+            continue
+        }
+        if in_single {
+            if c == '\'' { in_single = false }
+            continue
+        }
+        if c == '"' { in_double = true }
+        else if c == '\'' { in_single = true }
+        else if c == ':' && (i + 1 == text.len() || text.byte(i + 1) == ' ') {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_block(lines: [YamlLine], mut pos: u64, min_indent: u64) -> YamlVal {
+    if pos >= lines.len() || lines[pos].indent < min_indent {
+        return .Null
+    }
+    if lines[pos].text == "-" || lines[pos].text.starts_with("- ") {
+        return parse_seq(lines, mut pos, lines[pos].indent)
+    }
+    parse_map(lines, mut pos, lines[pos].indent)
+}
+
+priv fn parse_seq(lines: [YamlLine], mut pos: u64, seq_indent: u64) -> YamlVal {
+    let items: Vec<YamlVal> = []
+    while pos < lines.len() {
+        let ln = lines[pos]
+        if ln.indent < seq_indent { break }
+        if ln.indent > seq_indent { break }
+        if !(ln.text == "-" || ln.text.starts_with("- ")) { break }
+
+        let rest = if ln.text.len() > 2 { ln.text[2..ln.text.len()].trim() } else { "" }
+        pos += 1
+
+        if rest.is_empty() {
+            if pos < lines.len() && lines[pos].indent > seq_indent {
+                items.push(parse_block(lines, mut pos, lines[pos].indent))
+            } else {
+                items.push(.Null)
+            }
+        } else if find_kv_colon(rest) is .Some(ci) {
+            let entries: Vec<(str, YamlVal)> = []
+            let key = unquote_key(rest[0..ci].trim())
+            let after = if ci + 1 < rest.len() { rest[(ci + 1)..rest.len()].trim() } else { "" }
+            let val = if after.is_empty() {
+                if pos < lines.len() && lines[pos].indent > seq_indent {
+                    parse_block(lines, mut pos, lines[pos].indent)
+                } else {
+                    YamlVal.Null
+                }
+            } else {
+                unquote_scalar(after)
+            }
+            entries.push((key, move val))
+
+            // Consume sibling keys aligned at seq_indent + 2 (or deeper than seq_indent)
+            if pos < lines.len() && lines[pos].indent > seq_indent {
+                let map_indent = lines[pos].indent
+                while pos < lines.len() {
+                    let sub = lines[pos]
+                    if sub.indent < map_indent { break }
+                    if sub.indent > map_indent { break }
+                    if sub.text == "-" || sub.text.starts_with("- ") { break }
+                    let .Some(sci) = find_kv_colon(sub.text) else { break }
+                    let sk = unquote_key(sub.text[0..sci].trim())
+                    let sa = if sci + 1 < sub.text.len() { sub.text[(sci + 1)..sub.text.len()].trim() } else { "" }
+                    pos += 1
+                    let sv = if sa.is_empty() {
+                        if pos < lines.len() && lines[pos].indent >= map_indent && (lines[pos].indent > map_indent || lines[pos].text == "-" || lines[pos].text.starts_with("- ")) {
+                            parse_block(lines, mut pos, lines[pos].indent)
+                        } else {
+                            YamlVal.Null
+                        }
+                    } else {
+                        unquote_scalar(sa)
+                    }
+                    entries.push((sk, move sv))
+                }
+            }
+            items.push(.Map(move entries))
+        } else {
+            items.push(unquote_scalar(rest))
+        }
+    }
+    .Seq(move items)
+}
+
+priv fn unquote_key(raw: str) -> str {
+    let v = unquote_scalar(raw)
+    match v {
+        .Str(s) => s,
+        _ => raw.trim().clone(),
+    }
+}
+
+priv fn parse_map(lines: [YamlLine], mut pos: u64, map_indent: u64) -> YamlVal {
+    let entries: Vec<(str, YamlVal)> = []
+    while pos < lines.len() {
+        let ln = lines[pos]
+        if ln.indent < map_indent { break }
+        if ln.indent > map_indent { break }
+        if ln.text == "-" || ln.text.starts_with("- ") { break }
+        let .Some(ci) = find_kv_colon(ln.text) else {
+            pos += 1
+            continue
+        }
+        let key = unquote_key(ln.text[0..ci].trim())
+        let after = if ci + 1 < ln.text.len() { ln.text[(ci + 1)..ln.text.len()].trim() } else { "" }
+        pos += 1
+        let val = if after.is_empty() {
+            // PyYAML outputs sequence items at the same indent as the parent key (`apps:\n- name: ...`)
+            if pos < lines.len() && (lines[pos].indent > map_indent || (lines[pos].indent == map_indent && (lines[pos].text == "-" || lines[pos].text.starts_with("- ")))) {
+                parse_block(lines, mut pos, lines[pos].indent)
+            } else {
+                YamlVal.Null
+            }
+        } else {
+            unquote_scalar(after)
+        }
+        entries.push((key, move val))
+    }
+    .Map(move entries)
+}
+
+pub fn parse(src: str) -> YamlVal {
+    let lines = tokenize_lines(src)
+    if lines.is_empty() {
+        return .Map([])
+    }
+    let pos: u64 = 0
+    parse_block(lines.view_of(), mut pos, lines[0].indent)
+}
+
+pub fn format_str(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let needs_quote = s.byte(0) == ' '
+        || s.byte(s.len() - 1) == ' '
+        || s.byte(0) == '-'
+        || s.byte(0) == '['
+        || s.byte(0) == '{'
+        || s.byte(0) == '\''
+        || s.byte(0) == '"'
+        || s.byte(0) == '#'
+        || s.byte(0) == '!'
+        || s.byte(0) == '*'
+        || s.byte(0) == '&'
+        || s.byte(0) == '%'
+        || s.byte(0) == '@'
+        || s.byte(0) == '`'
+        || s.contains(": ")
+        || s.ends_with(":")
+        || s.contains("#")
+        || s.contains("\n")
+        || s.contains("\r")
+    let lower = std.text.ascii_lower_str(s)
+    let is_kw = lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "~"
+    if needs_quote || is_kw {
+        if !s.contains("'") && !s.contains("\n") && !s.contains("\r") {
+            return "'$s'"
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_byte('"')
+        for i in 0..s.len() {
+            let c: u8 = s.byte(i)
+            match c {
+                '\\' => b.push_str("\\\\"),
+                '"' => b.push_str("\\\""),
+                '\n' => b.push_str("\\n"),
+                '\r' => b.push_str("\\r"),
+                '\t' => b.push_str("\\t"),
+                _ => b.push_byte(c),
+            }
+        }
+        b.push_byte('"')
+        return b.to_str() ?? "''"
+    }
+    s.clone()
+}

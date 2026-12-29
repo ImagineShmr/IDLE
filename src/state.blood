@@ -1,0 +1,135 @@
+namespace idle_engine.state
+
+@derive(Copy, Eq, Show)
+pub enum EngineState {
+    Idle
+    Listening
+    Calibrating
+    ClapPending
+    Launching
+    Cooldown
+    Paused
+}
+
+pub fn EngineState.as_str(s: EngineState) -> str {
+    match s {
+        .Idle => "IDLE",
+        .Listening => "LISTENING",
+        .Calibrating => "CALIBRATING",
+        .ClapPending => "CLAP_PENDING",
+        .Launching => "LAUNCHING",
+        .Cooldown => "COOLDOWN",
+        .Paused => "PAUSED",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClapPattern {
+    DoubleClap
+    SingleClap
+}
+
+pub fn ClapPattern.as_str(p: ClapPattern) -> str {
+    match p {
+        .DoubleClap => "DOUBLE_CLAP",
+        .SingleClap => "SINGLE_CLAP",
+    }
+}
+
+pub fn ClapPattern.from_str(s: str) -> ClapPattern fails { std.Malformed } {
+    let t = std.text.ascii_upper_str(s.trim())
+    if t == "DOUBLE_CLAP" { return .DoubleClap }
+    if t == "SINGLE_CLAP" { return .SingleClap }
+    fail std.Malformed { at: 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TriggerMode {
+    Hybrid
+    VoiceOnly
+    ClapOnly
+}
+
+pub fn TriggerMode.as_str(m: TriggerMode) -> str {
+    match m {
+        .Hybrid => "HYBRID",
+        .VoiceOnly => "VOICE_ONLY",
+        .ClapOnly => "CLAP_ONLY",
+    }
+}
+
+pub fn TriggerMode.from_str(s: str) -> TriggerMode fails { std.Malformed } {
+    let t = std.text.ascii_upper_str(s.trim())
+    if t == "HYBRID" { return .Hybrid }
+    if t == "VOICE_ONLY" { return .VoiceOnly }
+    if t == "CLAP_ONLY" { return .ClapOnly }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn TriggerMode.next(m: TriggerMode) -> TriggerMode {
+    match m {
+        .Hybrid => .VoiceOnly,
+        .VoiceOnly => .ClapOnly,
+        .ClapOnly => .Hybrid,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AppType {
+    Executable
+    Url
+    Command
+}
+
+pub fn AppType.as_str(t: AppType) -> str {
+    match t {
+        .Executable => "EXECUTABLE",
+        .Url => "URL",
+        .Command => "COMMAND",
+    }
+}
+
+pub fn AppType.from_str(s: str) -> AppType fails { std.Malformed } {
+    let t = std.text.ascii_upper_str(s.trim())
+    if t == "EXECUTABLE" { return .Executable }
+    if t == "URL" { return .Url }
+    if t == "COMMAND" { return .Command }
+    fail std.Malformed { at: 0 }
+}
+
+@derive(Copy)
+pub struct AudioMetrics {
+    pub rms: f64 = 0.0
+    pub peak: f64 = 0.0
+    pub filt_peak: f64 = 0.0
+    pub crest_factor: f64 = 1.0
+    pub in_band_ratio: f64 = 0.0
+    pub speech_ratio: f64 = 0.0
+    pub is_transient: bool = false
+    pub timestamp_ms: u64 = 0
+}
+
+pub struct EngineStatus {
+    pub state: EngineState = .Idle
+    pub trigger_mode: TriggerMode = .Hybrid
+    pub input_device_name: str = "Default"
+    pub input_device_index: Option<i32> = .None
+    pub baseline_noise_rms: f64 = 0.008
+    pub peak_threshold: f64 = 0.18
+    pub crest_threshold: f64 = 3.0
+    pub last_clap_ms: u64 = 0
+    pub clap_count_session: u64 = 0
+    pub voice_trigger_count: u64 = 0
+    pub launch_count_session: u64 = 0
+    pub last_launch_ms: Option<u64> = .None
+    pub last_launch_status: str = "Ready"
+}
+
+pub fn EngineStatus.new(mode: TriggerMode, peak_threshold: f64, crest_threshold: f64) -> EngineStatus {
+    EngineStatus {
+        state: .Idle,
+        trigger_mode: mode,
+        peak_threshold: peak_threshold,
+        crest_threshold: crest_threshold,
+    }
+}

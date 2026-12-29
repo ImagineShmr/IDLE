@@ -1,0 +1,301 @@
+namespace idle_engine.app_manager
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        if width <= 3 { return s[0..std.num.min(width, s.len())].clone() }
+        return "${s[0..(width - 3)]}..."
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    for _ in 0..(width - s.len()) {
+        b.push_byte(' ')
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out(s)).is_ok()
+}
+
+pub fn print_configured_apps(cfg: idle_engine.config.IdleConfig) needs { std.sys.Stdio } {
+    write_out("\nI.D.L.E. Configured Workspace Applications\n")
+    write_out("  #   App Name            Type          Status     Delay    Max   Target\n")
+    write_out("  --- ------------------- ------------- ---------- -------- ----- --------------------------------------\n")
+    for i in 0..cfg.apps.len() {
+        let app = cfg.apps[i]
+        let idx = pad_right("${i + 1}", 3)
+        let name = pad_right(app.name, 19)
+        let ty = pad_right(app.app_type.as_str(), 13)
+        let st = pad_right(if app.enabled { "ENABLED" } else { "DISABLED" }, 10)
+        let dl = pad_right("${app.delay_ms}ms", 8)
+        let mx = pad_right(if app.maximize { "YES" } else { "NO" }, 5)
+        let args_prev = if app.args.is_empty() {
+            ""
+        } else if app.args.len() == 1 {
+            " (${app.args[0]})"
+        } else {
+            " (${app.args[0]} ${app.args[1]})"
+        }
+        write_out("  $idx $name $ty $st $dl $mx ${app.target}$args_prev\n")
+    }
+    write_out("\n")
+}
+
+pub fn print_discovered_apps(apps: [idle_engine.discovery.DiscoveredApp]) needs { std.sys.Stdio } {
+    write_out("\nDiscovered User Applications on PC (${apps.len()} found)\n")
+    write_out("  #   Application Name            Category                Source                  Target\n")
+    write_out("  --- --------------------------- ----------------------- ----------------------- ------------------------------\n")
+    for i in 0..apps.len() {
+        let app = apps[i]
+        let idx = pad_right("${i + 1}", 3)
+        let name = pad_right(app.name, 27)
+        let cat = pad_right(app.category, 23)
+        let src = pad_right(app.source, 23)
+        write_out("  $idx $name $cat $src ${app.target}\n")
+    }
+    write_out("\n")
+}
+
+pub fn add_app_to_config(
+    mut cfg: idle_engine.config.IdleConfig,
+    query_or_name: str,
+    explicit_target: Option<str> = .None,
+    config_path: str = "",
+) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    if explicit_target is .Some(target) {
+        let t_lower = std.text.ascii_lower_str(target.trim())
+        let is_url = t_lower.starts_with("http://") || t_lower.starts_with("https://")
+        if is_url {
+            // BUG FIX: prefer already-installed PWA for URLs (Chrome/Edge/Brave/Firefox)
+            let pwas = idle_engine.discovery.scan_installed_pwas()
+            if idle_engine.discovery.match_pwa(pwas.view_of(), query_or_name, target) is .Some(pwa) {
+                let wd: Option<str> = if pwa.working_dir.is_empty() { .None } else { .Some(pwa.working_dir.clone()) }
+                cfg.apps.push(idle_engine.config.AppTargetConfig {
+                    name: query_or_name.clone(),
+                    target: pwa.target.clone(),
+                    app_type: .Executable,
+                    args: pwa.args.clone(),
+                    enabled: true,
+                    delay_ms: 300,
+                    process_match: .None,
+                    working_directory: wd,
+                    maximize: true,
+                })
+                cfg.save_to_file(config_path)
+                return (true, "Added \"$query_or_name\" using installed PWA (${pwa.browser}: ${pwa.name})")
+            }
+
+            let prog_files = std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"
+            let chrome = std.path.join_in(.Windows, prog_files, "Google\\Chrome\\Application\\chrome.exe")
+            if (std.sys.Fs.exists(chrome) ?? false) {
+                cfg.apps.push(idle_engine.config.AppTargetConfig {
+                    name: query_or_name.clone(),
+                    target: chrome,
+                    app_type: .Executable,
+                    args: ["--app=$target", "--start-maximized"],
+                    enabled: true,
+                    delay_ms: 300,
+                    process_match: .None,
+                    working_directory: .None,
+                    maximize: true,
+                })
+                cfg.save_to_file(config_path)
+                return (true, "Added \"$query_or_name\" -> Chrome --app=$target")
+            }
+
+            cfg.apps.push(idle_engine.config.AppTargetConfig {
+                name: query_or_name.clone(),
+                target: target.clone(),
+                app_type: .Url,
+                args: [],
+                enabled: true,
+                delay_ms: 300,
+                process_match: .None,
+                working_directory: .None,
+                maximize: true,
+            })
+            cfg.save_to_file(config_path)
+            return (true, "Added \"$query_or_name\" -> $target")
+        }
+
+        let is_zed = idle_engine.config.is_zed_exe(target)
+        let pm = idle_engine.discovery.resolve_process_match(target, [])
+        let wd: Option<str> = if is_zed {
+            .None
+        } else if (try std.path.parent_in(.Windows, target)).ok() is .Some(p) {
+            .Some(p)
+        } else {
+            .None
+        }
+        cfg.apps.push(idle_engine.config.AppTargetConfig {
+            name: query_or_name.clone(),
+            target: target.clone(),
+            app_type: .Executable,
+            args: [],
+            enabled: true,
+            delay_ms: 250,
+            process_match: pm,
+            working_directory: wd,
+            maximize: true,
+        })
+        cfg.save_to_file(config_path)
+        return (true, "Added \"$query_or_name\" -> $target")
+    }
+
+    // Auto-discover by name (includes installed PWAs!)
+    let .Some(found) = idle_engine.discovery.find_app_by_name(query_or_name) else {
+        return (false, "Could not find any installed application matching \"$query_or_name\". Please specify full executable path.")
+    }
+    let found_lower = std.text.ascii_lower_str(found.name)
+    for i in 0..cfg.apps.len() {
+        if std.text.ascii_lower_str(cfg.apps[i].name) == found_lower {
+            return (false, "Application \"${found.name}\" is already in your workspace config.")
+        }
+    }
+    let pm = idle_engine.discovery.resolve_process_match(found.target, found.args.view_of())
+    let is_zed = idle_engine.config.is_zed_exe(found.target)
+    let args: Vec<str> = if is_zed { [] } else { found.args.clone() }
+    let wd: Option<str> = if is_zed { .None } else { found.working_dir.clone() }
+    cfg.apps.push(idle_engine.config.AppTargetConfig {
+        name: found.name.clone(),
+        target: found.target.clone(),
+        app_type: found.app_type,
+        args: move args,
+        enabled: true,
+        delay_ms: 250,
+        process_match: pm,
+        working_directory: wd,
+        maximize: true,
+    })
+    cfg.save_to_file(config_path)
+    (true, "Found and added \"${found.name}\" (${found.target})")
+}
+
+pub fn remove_app_from_config(
+    mut cfg: idle_engine.config.IdleConfig,
+    identifier: str,
+    config_path: str = "",
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, idle_engine.win32.Win32 } {
+    if cfg.apps.is_empty() {
+        return (false, "No applications currently configured.")
+    }
+    if (try std.num.parse_u64(identifier.trim())).ok() is .Some(num) {
+        if num >= 1 && num <= cfg.apps.len() {
+            let rm_idx = num - 1
+            let removed_name = cfg.apps[rm_idx].name.clone()
+            let kept: Vec<idle_engine.config.AppTargetConfig> = []
+            for i in 0..cfg.apps.len() {
+                if i != rm_idx { kept.push(cfg.apps[i].clone()) }
+            }
+            cfg.apps = move kept
+            cfg.save_to_file(config_path)
+            return (true, "Removed [$num] \"$removed_name\"")
+        }
+        return (false, "Index $identifier out of range (1 to ${cfg.apps.len()}).")
+    }
+
+    let q = std.text.ascii_lower_str(identifier.trim())
+    let match_idx: Option<u64> = .None
+    for i in 0..cfg.apps.len() {
+        let nl = std.text.ascii_lower_str(cfg.apps[i].name)
+        if nl == q || nl.contains(q) {
+            match_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = match_idx else {
+        return (false, "No configured app matching \"$identifier\".")
+    }
+    let removed_name = cfg.apps[idx].name.clone()
+    let kept: Vec<idle_engine.config.AppTargetConfig> = []
+    for i in 0..cfg.apps.len() {
+        if i != idx { kept.push(cfg.apps[i].clone()) }
+    }
+    cfg.apps = move kept
+    cfg.save_to_file(config_path)
+    (true, "Removed \"$removed_name\"")
+}
+
+pub fn toggle_app_state(
+    mut cfg: idle_engine.config.IdleConfig,
+    identifier: str,
+    enable: Option<bool> = .None,
+    config_path: str = "",
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, idle_engine.win32.Win32 } {
+    let target_idx: Option<u64> = .None
+    if (try std.num.parse_u64(identifier.trim())).ok() is .Some(num) {
+        if num >= 1 && num <= cfg.apps.len() {
+            target_idx = .Some(num - 1)
+        } else {
+            return (false, "Index $identifier out of range.")
+        }
+    } else {
+        let q = std.text.ascii_lower_str(identifier.trim())
+        for i in 0..cfg.apps.len() {
+            let nl = std.text.ascii_lower_str(cfg.apps[i].name)
+            if nl == q || nl.contains(q) {
+                target_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = target_idx else {
+        return (false, "No configured app matching \"$identifier\".")
+    }
+    cfg.apps[idx].enabled = match enable {
+        .Some(b) => b,
+        .None => !cfg.apps[idx].enabled,
+    }
+    let name = cfg.apps[idx].name.clone()
+    let state_str = if cfg.apps[idx].enabled { "ENABLED" } else { "DISABLED" }
+    cfg.save_to_file(config_path)
+    (true, "App \"$name\" is now $state_str.")
+}
+
+pub fn run_interactive_app_config(mut cfg: idle_engine.config.IdleConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, idle_engine.win32.Win32 } {
+    write_out("\n=== I.D.L.E. WORKSPACE APP CONFIGURATION ===\n")
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        print_configured_apps(cfg)
+        write_out("Options:\n  [1-N] Toggle Enable/Disable   [A] Add app   [D] Remove app   [S] Scan PC   [Q] Save & Quit\nSelect: ")
+        let line = ((try reader.next_line()).ok() ?? Option<str>.None) ?? "Q"
+        let choice = line.trim()
+        let up = std.text.ascii_upper_str(choice)
+        if up == "Q" || up.is_empty() { break }
+        if (try std.num.parse_u64(choice)).ok() is .Some(_) {
+            let (_, msg) = toggle_app_state(mut cfg, choice)
+            write_out("$msg\n")
+        } else if up == "A" {
+            write_out("Enter App Name, Search Query, or URL: ")
+            if ((try reader.next_line()).ok() ?? Option<str>.None) is .Some(q) {
+                let qt = q.trim()
+                if !qt.is_empty() {
+                    let (_, msg) = add_app_to_config(mut cfg, qt)
+                    write_out("$msg\n")
+                }
+            }
+        } else if up == "D" {
+            write_out("Enter App Index # or Name to remove: ")
+            if ((try reader.next_line()).ok() ?? Option<str>.None) is .Some(q) {
+                let qt = q.trim()
+                if !qt.is_empty() {
+                    let (_, msg) = remove_app_from_config(mut cfg, qt)
+                    write_out("$msg\n")
+                }
+            }
+        } else if up == "S" {
+            let discovered = idle_engine.discovery.scan_installed_apps()
+            print_discovered_apps(discovered.view_of())
+            write_out("Enter # to add (or Enter to cancel): ")
+            if ((try reader.next_line()).ok() ?? Option<str>.None) is .Some(p) {
+                if (try std.num.parse_u64(p.trim())).ok() is .Some(num) {
+                    if num >= 1 && num <= discovered.len() {
+                        let d = discovered[num - 1]
+                        let (_, msg) = add_app_to_config(mut cfg, d.name, .Some(d.target.clone()))
+                        write_out("$msg\n")
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,500 @@
+namespace idle_engine.config
+
+pub struct AppTargetConfig {
+    pub name: str
+    pub target: str
+    pub app_type: idle_engine.state.AppType = .Executable
+    pub args: Vec<str> = []
+    pub enabled: bool = true
+    pub delay_ms: u64 = 250
+    pub process_match: Option<str> = .None
+    pub working_directory: Option<str> = .None
+    pub maximize: bool = true
+}
+
+pub struct VoiceKeywordConfig {
+    pub enabled: bool = true
+    pub trigger_mode: idle_engine.state.TriggerMode = .Hybrid
+    pub keywords: Vec<str> = ["wake up", "les gro", "lets go", "let's go"]
+    pub min_confidence: f64 = 0.50
+}
+
+pub struct AudioConfig {
+    pub device_index: Option<i32> = .None
+    pub sample_rate: u32 = 44100
+    pub chunk_size: u32 = 1024
+    pub low_cutoff_hz: f64 = 1200.0
+    pub high_cutoff_hz: f64 = 4800.0
+    pub peak_threshold: f64 = 0.18
+    pub crest_threshold: f64 = 3.0
+    pub energy_rise_threshold: f64 = 2.0
+    pub pattern: idle_engine.state.ClapPattern = .DoubleClap
+    pub min_clap_interval_ms: u64 = 150
+    pub max_clap_interval_ms: u64 = 750
+    pub cooldown_ms: u64 = 2500
+    pub auto_calibrate: bool = false
+    pub calibration_duration_sec: f64 = 1.5
+}
+
+pub struct VoiceConfig {
+    pub enabled: bool = false
+    pub phrase: str = ""
+    pub voice_index: u64 = 0
+    pub speech_rate: i32 = 175
+    pub volume: f64 = 1.0
+    pub play_arc_reactor_sfx: bool = false
+}
+
+pub struct IdleConfig {
+    pub audio: AudioConfig = AudioConfig {}
+    pub keywords: VoiceKeywordConfig = VoiceKeywordConfig {}
+    pub voice: VoiceConfig = VoiceConfig {}
+    pub apps: Vec<AppTargetConfig> = []
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let local = "idle_config.yaml"
+    if (std.sys.Fs.exists(local) ?? false) {
+        return local
+    }
+    let root = get_idle_root()
+    if !root.is_empty() && root != "." {
+        let candidate = std.path.join_in(.Windows, root, "idle_config.yaml")
+        if (std.sys.Fs.exists(candidate) ?? false) {
+            return candidate
+        }
+    }
+    local
+}
+
+pub fn get_idle_root() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, idle_engine.win32.Win32 } {
+    if std.sys.Env.var("IDLE_ROOT") is .Some(root) {
+        if !root.is_empty() && (std.sys.Fs.exists(root) ?? false) {
+            return root
+        }
+    }
+    let exe_opt: Option<str> = match idle_engine.win32.self_exe_path() {
+        .Some(p) => .Some(p),
+        .None => (try std.sys.Process.self_path()).ok(),
+    }
+    if exe_opt is .Some(exe) {
+        if (try std.path.parent_in(.Windows, exe)).ok() is .Some(parent) {
+            let p_lower = std.text.ascii_lower_str(parent)
+            if p_lower.ends_with("\\bin") || p_lower.ends_with("/bin") {
+                if (try std.path.parent_in(.Windows, parent)).ok() is .Some(root) {
+                    return root
+                }
+            }
+            return parent
+        }
+    }
+    "."
+}
+
+pub fn normalize_path_key(p: str) -> str {
+    let s = p.trim().replace("\"", "").replace("/", "\\")
+    let out = std.text.ascii_lower_str(s)
+    loop (cur: str = out) {
+        if cur.len() > 3 && cur.ends_with("\\") {
+            continue(cur[0..(cur.len() - 1)].clone())
+        }
+        break cur
+    }
+}
+
+pub fn is_zed_exe(target: str) -> bool {
+    let base = normalize_path_key(target)
+    base.ends_with("\\zed.exe") || base == "zed.exe"
+}
+
+pub fn build_default_apps() -> Vec<AppTargetConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let cwd = get_idle_root()
+    let user_profile = std.sys.Env.var("USERPROFILE") ?? ""
+    let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? std.path.join_in(.Windows, user_profile, "AppData\\Local")
+    let prog_files = std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"
+    let prog_files_x86 = std.sys.Env.var("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+
+    let ag_path = std.path.join_in(.Windows, local_app_data, "Programs\\Antigravity\\Antigravity.exe")
+    if !(std.sys.Fs.exists(ag_path) ?? false) {
+        if idle_engine.win32.find_in_path("antigravity") is .Some(f) { ag_path = f }
+        else if idle_engine.win32.find_in_path("agy") is .Some(f) { ag_path = f }
+    }
+
+    // Prefer the Zed GUI binary directly so launching Zed never replaces "This Window" with a CLI path
+    let zed_gui = std.path.join_in(.Windows, local_app_data, "Programs\\Zed\\Zed.exe")
+    let zed_bin = std.path.join_in(.Windows, local_app_data, "Programs\\Zed\\bin\\Zed.exe")
+    let zed_path = if (std.sys.Fs.exists(zed_gui) ?? false) {
+        zed_gui
+    } else if (std.sys.Fs.exists(zed_bin) ?? false) {
+        zed_bin
+    } else {
+        idle_engine.win32.find_in_path("zed") ?? zed_gui
+    }
+
+    let firefox_path = std.path.join_in(.Windows, prog_files, "Mozilla Firefox\\firefox.exe")
+    if !(std.sys.Fs.exists(firefox_path) ?? false) {
+        if idle_engine.win32.find_in_path("firefox") is .Some(f) { firefox_path = f }
+    }
+
+    let chrome_path = std.path.join_in(.Windows, prog_files, "Google\\Chrome\\Application\\chrome.exe")
+    let edge_path = std.path.join_in(.Windows, prog_files_x86, "Microsoft\\Edge\\Application\\msedge.exe")
+
+    let browser_runner = if (std.sys.Fs.exists(chrome_path) ?? false) {
+        chrome_path.clone()
+    } else if (std.sys.Fs.exists(edge_path) ?? false) {
+        edge_path.clone()
+    } else {
+        ""
+    }
+
+    let apps: Vec<AppTargetConfig> = [
+        AppTargetConfig {
+            name: "Antigravity",
+            target: ag_path,
+            app_type: .Executable,
+            args: [cwd.clone()],
+            enabled: true,
+            delay_ms: 200,
+            process_match: .Some("Antigravity.exe"),
+            working_directory: .Some(cwd),
+            maximize: true,
+        },
+        // BUG FIX: never pass cwd/IDLE repo to Zed — restore where the user left off!
+        AppTargetConfig {
+            name: "Zed",
+            target: zed_path,
+            app_type: .Executable,
+            args: [],
+            enabled: true,
+            delay_ms: 200,
+            process_match: .Some("Zed.exe"),
+            working_directory: .None,
+            maximize: true,
+        },
+        AppTargetConfig {
+            name: "Firefox",
+            target: firefox_path,
+            app_type: .Executable,
+            args: ["-maximized"],
+            enabled: true,
+            delay_ms: 300,
+            process_match: .Some("firefox.exe"),
+            working_directory: .None,
+            maximize: true,
+        },
+    ]
+
+    // BUG FIX: prefer already-installed PWAs (Chrome Apps / Edge Apps / Brave Apps / Firefox Web Apps)
+    let pwas = idle_engine.discovery.scan_installed_pwas()
+    let yt_app = make_default_pwa_entry("YT Music", "https://music.youtube.com", browser_runner, pwas.view_of())
+    apps.push(move yt_app)
+    let keep_app = make_default_pwa_entry("Google Keep", "https://keep.google.com", browser_runner, pwas.view_of())
+    apps.push(move keep_app)
+
+    apps
+}
+
+priv fn make_default_pwa_entry(
+    display_name: str,
+    url: str,
+    browser_runner: str,
+    pwas: [idle_engine.discovery.InstalledPwa],
+) -> AppTargetConfig {
+    if idle_engine.discovery.match_pwa(pwas, display_name, url, browser_runner) is .Some(pwa) {
+        return AppTargetConfig {
+            name: display_name.clone(),
+            target: pwa.target.clone(),
+            app_type: .Executable,
+            args: pwa.args.clone(),
+            enabled: true,
+            delay_ms: 300,
+            process_match: .None,
+            working_directory: if pwa.working_dir.is_empty() { .None } else { .Some(pwa.working_dir.clone()) },
+            maximize: true,
+        }
+    }
+    if !browser_runner.is_empty() {
+        return AppTargetConfig {
+            name: display_name.clone(),
+            target: browser_runner.clone(),
+            app_type: .Executable,
+            args: ["--app=$url", "--start-maximized"],
+            enabled: true,
+            delay_ms: 300,
+            process_match: .None,
+            working_directory: .None,
+            maximize: true,
+        }
+    }
+    AppTargetConfig {
+        name: display_name.clone(),
+        target: url.clone(),
+        app_type: .Url,
+        args: [],
+        enabled: true,
+        delay_ms: 300,
+        process_match: .None,
+        working_directory: .None,
+        maximize: true,
+    }
+}
+
+pub fn IdleConfig.from_yaml(src: str) -> IdleConfig {
+    let root = idle_engine.yaml.parse(src)
+    let cfg = IdleConfig {}
+
+    if root.get_view("audio") is .Some(a) {
+        if a.get_view("device_index") is .Some(v) {
+            cfg.audio.device_index = match v.as_i64() {
+                .Some(n) => if n >= 0 { .Some(n.to_i32()) } else { .None },
+                .None => .None,
+            }
+        }
+        if a.get_view("sample_rate") is .Some(v) {
+            if v.as_u64() is .Some(n) { cfg.audio.sample_rate = n.to_u32() }
+        }
+        if a.get_view("chunk_size") is .Some(v) {
+            if v.as_u64() is .Some(n) { cfg.audio.chunk_size = n.to_u32() }
+        }
+        if a.get_view("low_cutoff_hz") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.audio.low_cutoff_hz = f }
+        }
+        if a.get_view("high_cutoff_hz") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.audio.high_cutoff_hz = f }
+        }
+        if a.get_view("peak_threshold") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.audio.peak_threshold = f }
+        }
+        if a.get_view("crest_threshold") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.audio.crest_threshold = f }
+        }
+        if a.get_view("energy_rise_threshold") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.audio.energy_rise_threshold = f }
+        }
+        if a.get_view("pattern") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                cfg.audio.pattern = idle_engine.state.ClapPattern.from_str(s) ?? .DoubleClap
+            }
+        }
+        if a.get_view("min_clap_interval_ms") is .Some(v) {
+            if v.as_u64() is .Some(n) { cfg.audio.min_clap_interval_ms = n }
+        }
+        if a.get_view("max_clap_interval_ms") is .Some(v) {
+            if v.as_u64() is .Some(n) { cfg.audio.max_clap_interval_ms = n }
+        }
+        if a.get_view("cooldown_ms") is .Some(v) {
+            if v.as_u64() is .Some(n) { cfg.audio.cooldown_ms = n }
+        }
+        if a.get_view("auto_calibrate") is .Some(v) {
+            if v.as_bool() is .Some(b) { cfg.audio.auto_calibrate = b }
+        }
+        if a.get_view("calibration_duration_sec") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.audio.calibration_duration_sec = f }
+        }
+    }
+
+    if root.get_view("keywords") is .Some(k) {
+        if k.get_view("enabled") is .Some(v) {
+            if v.as_bool() is .Some(b) { cfg.keywords.enabled = b }
+        }
+        if k.get_view("trigger_mode") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                cfg.keywords.trigger_mode = idle_engine.state.TriggerMode.from_str(s) ?? .Hybrid
+            }
+        }
+        if k.get_view("keywords") is .Some(v) {
+            if v.as_seq_view() is .Some(items) {
+                let kws: Vec<str> = []
+                for i in 0..items.len() {
+                    if items[i].as_str() is .Some(s) {
+                        kws.push(s)
+                    }
+                }
+                if !kws.is_empty() {
+                    cfg.keywords.keywords = move kws
+                }
+            }
+        }
+        if k.get_view("min_confidence") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.keywords.min_confidence = f }
+        }
+    }
+
+    if root.get_view("voice") is .Some(vc) {
+        if vc.get_view("enabled") is .Some(v) {
+            if v.as_bool() is .Some(b) { cfg.voice.enabled = b }
+        }
+        if vc.get_view("phrase") is .Some(v) {
+            if v.as_str() is .Some(s) { cfg.voice.phrase = s }
+        }
+        if vc.get_view("voice_index") is .Some(v) {
+            if v.as_u64() is .Some(n) { cfg.voice.voice_index = n }
+        }
+        if vc.get_view("speech_rate") is .Some(v) {
+            if v.as_i64() is .Some(n) { cfg.voice.speech_rate = n.to_i32() }
+        }
+        if vc.get_view("volume") is .Some(v) {
+            if v.as_f64() is .Some(f) { cfg.voice.volume = f }
+        }
+        if vc.get_view("play_arc_reactor_sfx") is .Some(v) {
+            if v.as_bool() is .Some(b) { cfg.voice.play_arc_reactor_sfx = b }
+        }
+    }
+
+    if root.get_view("apps") is .Some(apps_val) {
+        if apps_val.as_seq_view() is .Some(items) {
+            let apps: Vec<AppTargetConfig> = []
+            for i in 0..items.len() {
+                let it = items[i]
+                let .Some(name) = (match it.get_view("name") { .Some(nv) => nv.as_str(), .None => Option<str>.None }) else { continue }
+                let .Some(target) = (match it.get_view("target") { .Some(tv) => tv.as_str(), .None => Option<str>.None }) else { continue }
+                let app_type: idle_engine.state.AppType = match it.get_view("app_type") {
+                    .Some(tv) => match tv.as_str() {
+                        .Some(s) => idle_engine.state.AppType.from_str(s) ?? .Executable,
+                        .None => .Executable,
+                    },
+                    .None => .Executable,
+                }
+                let args: Vec<str> = []
+                if it.get_view("args") is .Some(av) {
+                    if av.as_seq_view() is .Some(arg_items) {
+                        for j in 0..arg_items.len() {
+                            if arg_items[j].as_str() is .Some(s) {
+                                args.push(s)
+                            }
+                        }
+                    }
+                }
+                let enabled = match it.get_view("enabled") { .Some(v) => v.as_bool() ?? true, .None => true }
+                let delay_ms = match it.get_view("delay_ms") { .Some(v) => v.as_u64() ?? 250, .None => 250 }
+                let process_match: Option<str> = match it.get_view("process_match") {
+                    .Some(v) => v.as_str(),
+                    .None => .None,
+                }
+                let working_directory: Option<str> = match it.get_view("working_directory") {
+                    .Some(v) => v.as_str(),
+                    .None => .None,
+                }
+                let maximize = match it.get_view("maximize") { .Some(v) => v.as_bool() ?? true, .None => true }
+                apps.push(AppTargetConfig {
+                    name: name,
+                    target: target,
+                    app_type: app_type,
+                    args: move args,
+                    enabled: enabled,
+                    delay_ms: delay_ms,
+                    process_match: process_match,
+                    working_directory: working_directory,
+                    maximize: maximize,
+                })
+            }
+            cfg.apps = move apps
+        }
+    }
+
+    cfg
+}
+
+pub fn IdleConfig.to_yaml(cfg: IdleConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    let dev_str = match cfg.audio.device_index {
+        .Some(idx) => "${idx}",
+        .None => "null",
+    }
+    b.push_str("audio:\n")
+    b.push_str("  device_index: $dev_str\n")
+    b.push_str("  sample_rate: ${cfg.audio.sample_rate}\n")
+    b.push_str("  chunk_size: ${cfg.audio.chunk_size}\n")
+    b.push_str("  low_cutoff_hz: ${cfg.audio.low_cutoff_hz}\n")
+    b.push_str("  high_cutoff_hz: ${cfg.audio.high_cutoff_hz}\n")
+    b.push_str("  peak_threshold: ${cfg.audio.peak_threshold}\n")
+    b.push_str("  crest_threshold: ${cfg.audio.crest_threshold}\n")
+    b.push_str("  energy_rise_threshold: ${cfg.audio.energy_rise_threshold}\n")
+    b.push_str("  pattern: ${cfg.audio.pattern.as_str()}\n")
+    b.push_str("  min_clap_interval_ms: ${cfg.audio.min_clap_interval_ms}\n")
+    b.push_str("  max_clap_interval_ms: ${cfg.audio.max_clap_interval_ms}\n")
+    b.push_str("  cooldown_ms: ${cfg.audio.cooldown_ms}\n")
+    b.push_str("  auto_calibrate: ${bool_str(cfg.audio.auto_calibrate)}\n")
+    b.push_str("  calibration_duration_sec: ${cfg.audio.calibration_duration_sec}\n")
+
+    b.push_str("keywords:\n")
+    b.push_str("  enabled: ${bool_str(cfg.keywords.enabled)}\n")
+    b.push_str("  trigger_mode: ${cfg.keywords.trigger_mode.as_str()}\n")
+    if cfg.keywords.keywords.is_empty() {
+        b.push_str("  keywords: []\n")
+    } else {
+        b.push_str("  keywords:\n")
+        for i in 0..cfg.keywords.keywords.len() {
+            b.push_str("  - ${idle_engine.yaml.format_str(cfg.keywords.keywords[i])}\n")
+        }
+    }
+    b.push_str("  min_confidence: ${cfg.keywords.min_confidence}\n")
+
+    b.push_str("voice:\n")
+    b.push_str("  enabled: ${bool_str(cfg.voice.enabled)}\n")
+    b.push_str("  phrase: ${idle_engine.yaml.format_str(cfg.voice.phrase)}\n")
+    b.push_str("  voice_index: ${cfg.voice.voice_index}\n")
+    b.push_str("  speech_rate: ${cfg.voice.speech_rate}\n")
+    b.push_str("  volume: ${cfg.voice.volume}\n")
+    b.push_str("  play_arc_reactor_sfx: ${bool_str(cfg.voice.play_arc_reactor_sfx)}\n")
+
+    if cfg.apps.is_empty() {
+        b.push_str("apps: []\n")
+    } else {
+        b.push_str("apps:\n")
+        for i in 0..cfg.apps.len() {
+            let app = cfg.apps[i]
+            b.push_str("- name: ${idle_engine.yaml.format_str(app.name)}\n")
+            b.push_str("  target: ${idle_engine.yaml.format_str(app.target)}\n")
+            b.push_str("  app_type: ${app.app_type.as_str()}\n")
+            if app.args.is_empty() {
+                b.push_str("  args: []\n")
+            } else {
+                b.push_str("  args:\n")
+                for j in 0..app.args.len() {
+                    b.push_str("  - ${idle_engine.yaml.format_str(app.args[j])}\n")
+                }
+            }
+            b.push_str("  enabled: ${bool_str(app.enabled)}\n")
+            b.push_str("  delay_ms: ${app.delay_ms}\n")
+            let pm = match app.process_match {
+                .Some(s) => idle_engine.yaml.format_str(s),
+                .None => "null",
+            }
+            let wd = match app.working_directory {
+                .Some(s) => idle_engine.yaml.format_str(s),
+                .None => "null",
+            }
+            b.push_str("  process_match: $pm\n")
+            b.push_str("  working_directory: $wd\n")
+            b.push_str("  maximize: ${bool_str(app.maximize)}\n")
+        }
+    }
+
+    b.to_str() ?? ""
+}
+
+priv fn bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn IdleConfig.load_from_file(path: str = "") -> IdleConfig needs { std.sys.Fs, std.sys.Env, std.sys.Process, idle_engine.win32.Win32 } {
+    let cfg_path = if path.is_empty() { default_config_path() } else { path.clone() }
+    if !(std.sys.Fs.exists(cfg_path) ?? false) {
+        let cfg = IdleConfig { apps: build_default_apps() }
+        cfg.save_to_file(cfg_path)
+        return cfg
+    }
+    let text = std.sys.Fs.read_text(cfg_path) ?? ""
+    let cfg = IdleConfig.from_yaml(text)
+    if cfg.apps.is_empty() {
+        cfg.apps = build_default_apps()
+    }
+    cfg
+}
+
+pub fn IdleConfig.save_to_file(cfg: IdleConfig, path: str = "") needs { std.sys.Fs, std.sys.Env, std.sys.Process, idle_engine.win32.Win32 } {
+    let cfg_path = if path.is_empty() { default_config_path() } else { path.clone() }
+    let text = cfg.to_yaml()
+    let _ = (try std.sys.write_text(cfg_path, text)).is_ok()
+}

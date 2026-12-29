@@ -1,0 +1,12 @@
+Package {
+    name: "idle_engine"
+    version: "2.0.0"
+    entry: "idle_engine.main"
+    ffi: Ffi {
+        symbols: ["idle_*"]
+        windows: Link {
+            c_sources: ["native/idle_win32.c"]
+            libs: ["winmm", "ole32", "uuid", "shell32", "advapi32", "user32", "kernel32", "shlwapi", "ntdll"]
+        }
+    }
+}

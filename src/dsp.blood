@@ -1,0 +1,262 @@
+namespace idle_engine.dsp
+
+/// Pure-Blood Acoustic DSP with radix-2 Cooley-Tukey FFT, bandpass filtering,
+/// spectral energy anti-speech rejection, crest factor analysis, and room calibration.
+@derive(Copy)
+pub struct AcousticDsp {
+    pub sample_rate: u32 = 44100
+    pub low_cutoff_hz: f64 = 1200.0
+    pub high_cutoff_hz: f64 = 4800.0
+    pub baseline_noise_rms: f64 = 0.005
+    priv prev_filt_rms: f64 = 0.0025
+}
+
+pub fn AcousticDsp.new(
+    sample_rate: u32 = 44100,
+    low_cutoff_hz: f64 = 1200.0,
+    high_cutoff_hz: f64 = 4800.0,
+    baseline_noise_rms: f64 = 0.005,
+) -> AcousticDsp {
+    AcousticDsp {
+        sample_rate: sample_rate,
+        low_cutoff_hz: low_cutoff_hz,
+        high_cutoff_hz: high_cutoff_hz,
+        baseline_noise_rms: baseline_noise_rms,
+        prev_filt_rms: baseline_noise_rms * 0.5,
+    }
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    loop (p: u64 = 1) {
+        if p >= n { break p }
+        continue(p * 2)
+    }
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT (forward when inverse == false).
+priv fn fft_in_place(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let n = re.len()
+    if n <= 1 { return }
+
+    // Bit-reversal permutation
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        loop (b: u64 = bit, jj: u64 = j) {
+            if (jj & b) == 0 {
+                j = jj ^ b
+                break
+            }
+            continue(b / 2, jj ^ b)
+        }
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+
+    let sign: f64 = if inverse { 1.0 } else { -1.0 }
+    loop (len: u64 = 2) {
+        if len > n { break }
+        let half = len / 2
+        let ang = sign * 2.0 * std.f64.PI / len.to_f64()
+        let (ws, wc) = std.f64.sin_cos(ang)
+        loop (start: u64 = 0) {
+            if start >= n { break }
+            let wr: f64 = 1.0
+            let wi: f64 = 0.0
+            for k in 0..half {
+                let u_idx = start + k
+                let v_idx = u_idx + half
+                let vr = re[v_idx] * wr - im[v_idx] * wi
+                let vi = re[v_idx] * wi + im[v_idx] * wr
+                let ur = re[u_idx]
+                let ui = im[u_idx]
+                re[u_idx] = ur + vr
+                im[u_idx] = ui + vi
+                re[v_idx] = ur - vr
+                im[v_idx] = ui - vi
+                let nwr = wr * wc - wi * ws
+                wi = wr * ws + wi * wc
+                wr = nwr
+            }
+            continue(start + len)
+        }
+        continue(len * 2)
+    }
+
+    if inverse {
+        let inv_n = 1.0 / n.to_f64()
+        for i in 0..n {
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+        }
+    }
+}
+
+pub fn AcousticDsp.apply_bandpass(dsp: AcousticDsp, audio: [f32]) -> Vec<f32> {
+    let orig_len = audio.len()
+    if orig_len == 0 {
+        return []
+    }
+    let n = next_pow2(orig_len)
+    let re = Vec.filled<f64>(n, 0.0)
+    let im = Vec.filled<f64>(n, 0.0)
+    for i in 0..orig_len {
+        re[i] = audio[i].to_f64()
+    }
+    fft_in_place(mut re, mut im, false)
+
+    let df = dsp.sample_rate.to_f64() / n.to_f64()
+    let half = n / 2
+    for k in 0..=half {
+        let freq = k.to_f64() * df
+        let keep = freq >= dsp.low_cutoff_hz && freq <= dsp.high_cutoff_hz
+        if !keep {
+            re[k] = 0.0
+            im[k] = 0.0
+            if k > 0 && k < half {
+                re[n - k] = 0.0
+                im[n - k] = 0.0
+            }
+        }
+    }
+
+    fft_in_place(mut re, mut im, true)
+    let out = Vec.with_capacity<f32>(orig_len)
+    for i in 0..orig_len {
+        out.push(re[i].to_f32())
+    }
+    out
+}
+
+pub fn AcousticDsp.compute_metrics(
+    mut dsp: AcousticDsp,
+    raw_audio: [f32],
+    peak_threshold: f64,
+    crest_threshold: f64,
+    rise_threshold: f64,
+    timestamp_ms: u64 = 0,
+) -> idle_engine.state.AudioMetrics {
+    let orig_len = raw_audio.len()
+    if orig_len == 0 {
+        return idle_engine.state.AudioMetrics {
+            rms: 0.0,
+            peak: 0.0,
+            filt_peak: 0.0,
+            crest_factor: 1.0,
+            in_band_ratio: 0.0,
+            speech_ratio: 99.0,
+            is_transient: false,
+            timestamp_ms: timestamp_ms,
+        }
+    }
+
+    let raw_peak: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    for i in 0..orig_len {
+        let s = raw_audio[i].to_f64()
+        let a = if s < 0.0 { -s } else { s }
+        if a > raw_peak { raw_peak = a }
+        sum_sq += s * s
+    }
+    let raw_rms = std.f64.sqrt(sum_sq / orig_len.to_f64()) + 0.000_000_1
+
+    // Single FFT pass yields both spectral energy ratios and bandpass-filtered signal
+    let n = next_pow2(orig_len)
+    let re = Vec.filled<f64>(n, 0.0)
+    let im = Vec.filled<f64>(n, 0.0)
+    for i in 0..orig_len {
+        re[i] = raw_audio[i].to_f64()
+    }
+    fft_in_place(mut re, mut im, false)
+
+    let df = dsp.sample_rate.to_f64() / n.to_f64()
+    let half = n / 2
+    let low_energy: f64 = 0.000_000_1
+    let clap_energy: f64 = 0.000_000_1
+
+    for k in 0..=half {
+        let freq = k.to_f64() * df
+        let mag_sq = re[k] * re[k] + im[k] * im[k]
+        if freq >= 80.0 && freq <= 850.0 {
+            low_energy += mag_sq
+        }
+        if freq >= 1800.0 && freq <= 4800.0 {
+            clap_energy += mag_sq
+        }
+        if !(freq >= dsp.low_cutoff_hz && freq <= dsp.high_cutoff_hz) {
+            re[k] = 0.0
+            im[k] = 0.0
+            if k > 0 && k < half {
+                re[n - k] = 0.0
+                im[n - k] = 0.0
+            }
+        }
+    }
+    let speech_ratio = low_energy / clap_energy
+
+    fft_in_place(mut re, mut im, true)
+    let filt_peak: f64 = 0.0
+    let filt_sum_sq: f64 = 0.0
+    for i in 0..orig_len {
+        let s = re[i]
+        let a = if s < 0.0 { -s } else { s }
+        if a > filt_peak { filt_peak = a }
+        filt_sum_sq += s * s
+    }
+    let filt_rms = std.f64.sqrt(filt_sum_sq / orig_len.to_f64()) + 0.000_000_1
+
+    let raw_crest = raw_peak / raw_rms
+    let filt_crest = filt_peak / filt_rms
+    let crest_factor = if filt_crest > raw_crest { filt_crest } else { raw_crest }
+
+    let in_band_ratio = filt_rms / raw_rms
+    let rise_ratio = filt_rms / (dsp.prev_filt_rms + 0.000_000_1)
+    let effective_peak = if filt_peak * 1.25 > raw_peak { filt_peak * 1.25 } else { raw_peak }
+
+    let is_transient = effective_peak >= peak_threshold
+        && crest_factor >= crest_threshold
+        && in_band_ratio >= 0.20
+        && speech_ratio <= 0.90
+        && (rise_ratio >= rise_threshold || effective_peak >= 0.25)
+
+    if !is_transient {
+        dsp.prev_filt_rms = 0.95 * dsp.prev_filt_rms + 0.05 * filt_rms
+        dsp.baseline_noise_rms = 0.99 * dsp.baseline_noise_rms + 0.01 * raw_rms
+    }
+
+    idle_engine.state.AudioMetrics {
+        rms: raw_rms,
+        peak: raw_peak,
+        filt_peak: filt_peak,
+        crest_factor: crest_factor,
+        in_band_ratio: in_band_ratio,
+        speech_ratio: speech_ratio,
+        is_transient: is_transient,
+        timestamp_ms: timestamp_ms,
+    }
+}
+
+pub fn AcousticDsp.calibrate(mut dsp: AcousticDsp, samples: [f32]) -> (f64, f64, f64) {
+    if samples.is_empty() {
+        return (0.18, 3.0, 2.0)
+    }
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 0.0
+    for i in 0..samples.len() {
+        let s = samples[i].to_f64()
+        let a = if s < 0.0 { -s } else { s }
+        if a > peak { peak = a }
+        sum_sq += s * s
+    }
+    let ambient_rms = std.f64.sqrt(sum_sq / samples.len().to_f64())
+    dsp.baseline_noise_rms = if ambient_rms > 0.003 { ambient_rms } else { 0.003 }
+    dsp.prev_filt_rms = dsp.baseline_noise_rms * 0.5
+    let suggested_peak = if peak * 3.0 > 0.16 { peak * 3.0 } else { 0.16 }
+    (suggested_peak, 2.8, 2.0)
+}

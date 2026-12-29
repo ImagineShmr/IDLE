@@ -1,0 +1,375 @@
+namespace idle_engine
+
+priv struct CliArgs {
+    hud: bool = false
+    daemon: bool = false
+    test_launch: bool = false
+    dry_run_launch: bool = false
+    calibrate: bool = false
+    list_devices: bool = false
+    device: Option<i32> = .None
+    mode: Option<str> = .None
+    autostart: bool = false
+    remove_autostart: bool = false
+    install_cli: bool = false
+    uninstall_cli: bool = false
+    status: bool = false
+    list_apps: bool = false
+    scan_apps: bool = false
+    add_app: Vec<str> = []
+    remove_app: Option<str> = .None
+    enable_app: Option<str> = .None
+    disable_app: Option<str> = .None
+    config_apps: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+priv fn parse_args(raw: [str]) -> Result<CliArgs, str> {
+    let out = CliArgs {}
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i]
+        match a {
+            "--hud" => out.hud = true,
+            "--daemon" => out.daemon = true,
+            "--test-launch" => out.test_launch = true,
+            "--dry-run-launch" => out.dry_run_launch = true,
+            "--calibrate" => out.calibrate = true,
+            "--list-devices" => out.list_devices = true,
+            "--autostart" => out.autostart = true,
+            "--remove-autostart" => out.remove_autostart = true,
+            "--install-cli" => out.install_cli = true,
+            "--uninstall-cli" => out.uninstall_cli = true,
+            "--status" => out.status = true,
+            "--list-apps" => out.list_apps = true,
+            "--scan-apps" => out.scan_apps = true,
+            "--config-apps" => out.config_apps = true,
+            "-h" | "--help" => out.help = true,
+            "-V" | "--version" => out.version = true,
+            "--device" => {
+                if i + 1 >= raw.len() { return .Err("Missing value for --device") }
+                i += 1
+                let idx = (try std.num.parse_i32(raw[i])).ok()
+                let .Some(v) = idx else { return .Err("Invalid integer for --device: ${raw[i]}") }
+                out.device = .Some(v)
+            },
+            "--mode" => {
+                if i + 1 >= raw.len() { return .Err("Missing value for --mode") }
+                i += 1
+                out.mode = .Some(raw[i].clone())
+            },
+            "--add-app" => {
+                while i + 1 < raw.len() && !raw[i + 1].starts_with("-") {
+                    i += 1
+                    out.add_app.push(raw[i].clone())
+                }
+                if out.add_app.is_empty() { return .Err("Missing name or path for --add-app") }
+            },
+            "--remove-app" => {
+                if i + 1 >= raw.len() { return .Err("Missing value for --remove-app") }
+                i += 1
+                out.remove_app = .Some(raw[i].clone())
+            },
+            "--enable-app" => {
+                if i + 1 >= raw.len() { return .Err("Missing value for --enable-app") }
+                i += 1
+                out.enable_app = .Some(raw[i].clone())
+            },
+            "--disable-app" => {
+                if i + 1 >= raw.len() { return .Err("Missing value for --disable-app") }
+                i += 1
+                out.disable_app = .Some(raw[i].clone())
+            },
+            _ => return .Err("Unknown option: $a"),
+        }
+        i += 1
+    }
+    .Ok(move out)
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out(s)).is_ok()
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    print_out("I.D.L.E. (Intelligent Digital Launch Engine) - Native Blood Edition 2.0.0\n\n")
+    print_out("Usage: idle-engine [OPTIONS]\n\n")
+    print_out("Options:\n")
+    print_out("  --hud                  Launch interactive Terminal HUD (default)\n")
+    print_out("  --daemon               Run headlessly in the background\n")
+    print_out("  --test-launch          Trigger workspace launch protocol immediately\n")
+    print_out("  --dry-run-launch       Print resolved launch commands (Zed & PWAs) without launching\n")
+    print_out("  --calibrate            Calibrate microphone for room noise\n")
+    print_out("  --list-devices         List audio input devices\n")
+    print_out("  --device INDEX         Microphone input device index\n")
+    print_out("  --mode MODE            Set trigger mode (HYBRID, VOICE_ONLY, CLAP_ONLY)\n")
+    print_out("  --autostart            Enable automatic startup with Windows\n")
+    print_out("  --remove-autostart     Disable automatic startup with Windows\n")
+    print_out("  --install-cli          Register global terminal commands\n")
+    print_out("  --uninstall-cli        Remove global terminal commands\n")
+    print_out("  --status               Check system status and configuration\n")
+    print_out("  --list-apps            List configured workspace target apps\n")
+    print_out("  --scan-apps            Scan PC for installed apps and PWAs\n")
+    print_out("  --add-app NAME [URL]   Add an app by name, path, or URL (prefers installed PWAs)\n")
+    print_out("  --remove-app ID        Remove an app by index or name\n")
+    print_out("  --enable-app ID        Enable a configured app\n")
+    print_out("  --disable-app ID       Disable a configured app\n")
+    print_out("  --config-apps          Interactive workspace app manager\n")
+    print_out("  -V, --version          Print version\n")
+    print_out("  -h, --help             Print help\n")
+}
+
+priv fn print_devices() needs { std.sys.Stdio, idle_engine.win32.Win32 } {
+    print_out("\nAvailable Audio Input Devices:\n")
+    let count = idle_engine.win32.Win32.audio_in_count()
+    let def_idx = idle_engine.win32.Win32.audio_in_default_index()
+    if count <= 0 {
+        print_out("  (No active audio input devices found)\n\n")
+        return
+    }
+    for i in 0..count {
+        let name = idle_engine.win32.audio_device_name(i) ?? "Device $i"
+        let mark = if i == def_idx { " (DEFAULT)" } else { "" }
+        let idx_str = if i < 10 { " $i" } else { "$i" }
+        print_out("  [$idx_str] $name$mark\n")
+    }
+    print_out("\n")
+}
+
+priv fn run_calibrate(mut cfg: idle_engine.config.IdleConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, idle_engine.win32.Win32 } {
+    print_out("\n--- I.D.L.E. Room Noise Calibration ---\n")
+    print_out("Measuring ambient background noise for ${cfg.audio.calibration_duration_sec} seconds. Please remain silent...\n")
+    let bus = idle_engine.events.EventBus.new()
+    let det = idle_engine.detector.AudioDetector.new(cfg.audio.clone(), cfg.keywords.clone())
+    if !det.calibrate_sync(mut bus) {
+        print_out("[FAIL] No active audio input device detected. Calibration aborted.\n\n")
+        return
+    }
+    print_out("\nCalibration Results:\n")
+    print_out("  Baseline Noise RMS : ${det.status.baseline_noise_rms}\n")
+    print_out("  Peak Threshold     : ${det.status.peak_threshold}\n")
+    print_out("  Crest Threshold    : ${det.status.crest_threshold}\n")
+    cfg.audio.peak_threshold = det.status.peak_threshold
+    cfg.audio.crest_threshold = det.status.crest_threshold
+    cfg.save_to_file()
+    print_out("Saved calibration to idle_config.yaml!\n\n")
+}
+
+priv fn run_dry_launch(cfg: idle_engine.config.IdleConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, idle_engine.win32.Win32 } {
+    let pwas = idle_engine.discovery.scan_installed_pwas()
+    let idle_root = idle_engine.config.get_idle_root()
+    print_out("\n--- I.D.L.E. Resolved Launch Plan (Dry Run) ---\n")
+    print_out("IDLE Root: $idle_root\n")
+    print_out("Installed PWAs detected: ${pwas.len()}\n")
+    for i in 0..pwas.len() {
+        let p = pwas[i]
+        print_out("  [PWA:${p.browser}] ${p.name} -> ${p.target} ${std.text.join(p.args, " ")} (url=${p.url})\n")
+    }
+    print_out("\nConfigured Apps:\n")
+    for i in 0..cfg.apps.len() {
+        let app = cfg.apps[i]
+        if !app.enabled { continue }
+        let (tgt, args, wd, is_pwa, _) = idle_engine.executor.resolve_launch_plan(app, pwas.view_of(), idle_root)
+        let tag = if is_pwa { "PWA" } else { "APP" }
+        let wd_s = wd ?? "<none>"
+        print_out("  [$tag] ${app.name}: ${idle_engine.win32.build_cmdline(tgt, args.view_of())} (cwd=$wd_s)\n")
+    }
+    print_out("\n")
+}
+
+priv fn run_test_launch(mut cfg: idle_engine.config.IdleConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, idle_engine.win32.Win32 } {
+    print_out("\n--- Testing I.D.L.E. Launch Sequence ---\n")
+    idle_engine.registry.resolve_missing_paths(mut cfg.apps)
+    let exec = idle_engine.executor.LaunchExecutor.new(cfg.apps.clone())
+    print_out("Launching configured applications:\n")
+    let results = exec.launch_all(true)
+    for i in 0..results.len() {
+        let r = results[i]
+        let sym = if r.success { "OK  " } else { "FAIL" }
+        print_out("  [$sym] ${r.app_name} -> ${r.message}\n")
+    }
+    print_out("\nLaunch sequence test completed.\n\n")
+}
+
+priv fn run_daemon(
+    cfg: idle_engine.config.IdleConfig,
+    mut det: idle_engine.detector.AudioDetector,
+    mut exec: idle_engine.executor.LaunchExecutor,
+    voice: idle_engine.voice.VoiceEngine,
+    mut bus: idle_engine.events.EventBus,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, idle_engine.win32.Win32 } {
+    det.start(mut bus)
+    print_out("[I.D.L.E.] Daemon active (${cfg.keywords.trigger_mode.as_str()}) on ${det.status.input_device_name}. Press Ctrl+C to terminate.\n")
+    while true {
+        det.poll(mut bus)
+        let events = bus.drain()
+        for i in 0..events.len() {
+            match events[i] {
+                .LaunchTriggered { trigger_source, timestamp_ms: _ } => {
+                    print_out("[I.D.L.E.] Trigger confirmed ($trigger_source)! Launching workspace...\n")
+                    voice.play_activation_sequence()
+                    let _ = exec.launch_all(false)
+                    det.trigger_cooldown(mut bus)
+                },
+                _ => (),
+            }
+        }
+        idle_engine.win32.Win32.sleep_ms(20)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, idle_engine.win32.Win32 } {
+        idle_engine.win32.Win32.console_init()
+        let raw_args = std.os.args()
+        let args = match parse_args(raw_args.view_of()) {
+            .Ok(a) => a,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 2
+            },
+        }
+
+        if args.help {
+            print_help()
+            return 0
+        }
+        if args.version {
+            print_out("idle-engine 2.0.0 (Blood native)\n")
+            return 0
+        }
+
+        let cfg = idle_engine.config.IdleConfig.load_from_file()
+
+        if args.list_apps {
+            idle_engine.app_manager.print_configured_apps(cfg)
+            return 0
+        }
+        if args.scan_apps {
+            let discovered = idle_engine.discovery.scan_installed_apps()
+            idle_engine.app_manager.print_discovered_apps(discovered.view_of())
+            return 0
+        }
+        if !args.add_app.is_empty() {
+            let q = args.add_app[0].clone()
+            let t: Option<str> = if args.add_app.len() > 1 { .Some(args.add_app[1].clone()) } else { .None }
+            let (ok, msg) = idle_engine.app_manager.add_app_to_config(mut cfg, q, t)
+            print_out("[${if ok { "OK" } else { "FAIL" }}] $msg\n")
+            return if ok { 0 } else { 1 }
+        }
+        if args.remove_app is .Some(id) {
+            let (ok, msg) = idle_engine.app_manager.remove_app_from_config(mut cfg, id)
+            print_out("[${if ok { "OK" } else { "FAIL" }}] $msg\n")
+            return if ok { 0 } else { 1 }
+        }
+        if args.enable_app is .Some(id) {
+            let (ok, msg) = idle_engine.app_manager.toggle_app_state(mut cfg, id, .Some(true))
+            print_out("[${if ok { "OK" } else { "FAIL" }}] $msg\n")
+            return if ok { 0 } else { 1 }
+        }
+        if args.disable_app is .Some(id) {
+            let (ok, msg) = idle_engine.app_manager.toggle_app_state(mut cfg, id, .Some(false))
+            print_out("[${if ok { "OK" } else { "FAIL" }}] $msg\n")
+            return if ok { 0 } else { 1 }
+        }
+        if args.config_apps {
+            idle_engine.app_manager.run_interactive_app_config(mut cfg)
+            return 0
+        }
+        if args.install_cli {
+            let (ok, actions) = idle_engine.cli_installer.install_cli_tools()
+            if ok {
+                print_out("[OK] I.D.L.E. CLI tools installed successfully!\n")
+                for i in 0..actions.len() { print_out("  - ${actions[i]}\n") }
+            } else {
+                print_out("[FAIL] Could not install CLI tools.\n")
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if args.uninstall_cli {
+            let (ok, actions) = idle_engine.cli_installer.uninstall_cli_tools()
+            if ok {
+                print_out("[OK] I.D.L.E. CLI tools uninstalled.\n")
+                for i in 0..actions.len() { print_out("  - ${actions[i]}\n") }
+            } else {
+                print_out("[FAIL] Could not uninstall CLI tools.\n")
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if args.autostart {
+            let ok = idle_engine.autostart.enable_autostart()
+            if ok {
+                print_out("[OK] I.D.L.E. added to Windows Startup folder.\n")
+            } else {
+                print_out("[FAIL] Could not register shortcut in Windows Startup folder.\n")
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if args.remove_autostart {
+            let ok = idle_engine.autostart.disable_autostart()
+            if ok {
+                print_out("[OK] I.D.L.E. removed from Windows Startup folder.\n")
+            } else {
+                print_out("[FAIL] Could not remove shortcut from Windows Startup folder.\n")
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if args.status {
+            let auto_s = if idle_engine.autostart.is_autostart_enabled() { "ENABLED" } else { "DISABLED" }
+            let cli_s = if idle_engine.cli_installer.is_cli_installed() { "INSTALLED" } else { "NOT INSTALLED" }
+            let active_count: u64 = 0
+            for i in 0..cfg.apps.len() {
+                if cfg.apps[i].enabled { active_count += 1 }
+            }
+            print_out("I.D.L.E. Autostart on Windows Boot: $auto_s\n")
+            print_out("I.D.L.E. Terminal CLI Commands   : $cli_s\n")
+            print_out("Configured Workspace Apps       : ${cfg.apps.len()} ($active_count active)\n")
+            return 0
+        }
+        if args.list_devices {
+            print_devices()
+            return 0
+        }
+
+        if args.device is .Some(d) {
+            cfg.audio.device_index = .Some(d)
+        }
+        if args.mode is .Some(m) {
+            let .Ok(parsed_mode) = (try { .Ok(idle_engine.state.TriggerMode.from_str(m)?) } catch { _ => .Err("x") }) else {
+                std.sys.Stdio.eprintln("error: Invalid --mode '$m' (expected HYBRID, VOICE_ONLY, or CLAP_ONLY)")
+                return 2
+            }
+            cfg.keywords.trigger_mode = parsed_mode
+        }
+
+        idle_engine.registry.resolve_missing_paths(mut cfg.apps)
+
+        if args.dry_run_launch {
+            run_dry_launch(cfg)
+            return 0
+        }
+        if args.calibrate {
+            run_calibrate(mut cfg)
+            return 0
+        }
+        if args.test_launch {
+            run_test_launch(mut cfg)
+            return 0
+        }
+
+        let bus = idle_engine.events.EventBus.new()
+        let det = idle_engine.detector.AudioDetector.new(cfg.audio.clone(), cfg.keywords.clone())
+        let exec = idle_engine.executor.LaunchExecutor.new(cfg.apps.clone())
+        let voice = idle_engine.voice.VoiceEngine.new(cfg.voice.clone())
+
+        if args.daemon {
+            run_daemon(cfg, mut det, mut exec, voice, mut bus)
+            return 0
+        }
+
+        let hud = idle_engine.tui.TerminalHud.new(move cfg, move det, move exec, move voice, move bus)
+        hud.run()
+        0
+    }
+}

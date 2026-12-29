@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-IDLE_ROOT="C:/ProjectDevelopment/IDLE"
-cd "$IDLE_ROOT" || exit 1
+export IDLE_ROOT="C:\ProjectDevelopment\IDLE"
 if [ $# -eq 0 ]; then
-    "$IDLE_ROOT/.venv/Scripts/python.exe" -m idle_engine.main --hud
+    "C:/ProjectDevelopment/IDLE/bin/idle-engine.exe" --hud
 else
-    "$IDLE_ROOT/.venv/Scripts/python.exe" -m idle_engine.main "$@"
+    "C:/ProjectDevelopment/IDLE/bin/idle-engine.exe" "$@"
 fi

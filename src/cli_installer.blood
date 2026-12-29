@@ -1,0 +1,227 @@
+namespace idle_engine.cli_installer
+
+pub const CLI_START_MARKER: str = "# <IDLE_CLI_INTEGRATION_START>"
+pub const CLI_END_MARKER: str = "# <IDLE_CLI_INTEGRATION_END>"
+
+pub fn get_bin_dir() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, idle_engine.win32.Win32 } {
+    let dir = std.path.join_in(.Windows, idle_engine.config.get_idle_root(), "bin")
+    let _ = (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    dir
+}
+
+pub fn get_powershell_profile_paths() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let user_profile = std.sys.Env.var("USERPROFILE") ?? "."
+    let docs: Vec<str> = [
+        std.path.join_in(.Windows, user_profile, "Documents"),
+        std.path.join_in(.Windows, user_profile, "OneDrive\\Documents"),
+    ]
+    if std.sys.Env.var("MYDOCUMENTS") is .Some(my_docs) {
+        if !my_docs.is_empty() && (std.sys.Fs.exists(my_docs) ?? false) && !docs.contains(my_docs) {
+            docs.push(my_docs)
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..docs.len() {
+        out.push(std.path.join_in(.Windows, docs[i], "WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"))
+        out.push(std.path.join_in(.Windows, docs[i], "PowerShell\\Microsoft.PowerShell_profile.ps1"))
+    }
+    out
+}
+
+pub fn get_bash_profile_paths() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "."
+    [
+        std.path.join_in(.Windows, home, ".bashrc"),
+        std.path.join_in(.Windows, home, ".bash_profile"),
+    ]
+}
+
+pub fn generate_cmd_script(idle_root: str) -> str {
+    "@echo off\nsetlocal\nset \"IDLE_ROOT=$idle_root\"\nif \"%~1\"==\"\" (\n    \"%IDLE_ROOT%\\bin\\idle-engine.exe\" --hud\n) else (\n    \"%IDLE_ROOT%\\bin\\idle-engine.exe\" %*\n)\n"
+}
+
+pub fn generate_bash_script(idle_root: str) -> str {
+    let posix = idle_root.replace("\\", "/")
+    "#!/usr/bin/env bash\nexport IDLE_ROOT=\"$idle_root\"\nif [ $$# -eq 0 ]; then\n    \"$posix/bin/idle-engine.exe\" --hud\nelse\n    \"$posix/bin/idle-engine.exe\" \"$$@\"\nfi\n"
+}
+
+pub fn generate_bash_profile_block(idle_root: str) -> str {
+    let posix = idle_root.replace("\\", "/")
+    "$CLI_START_MARKER\n# I.D.L.E. - Intelligent Digital Launch Engine Bash Integration\nalias idle='\"$posix/bin/idle\"'\nalias idlex='\"$posix/bin/idlex\"'\nalias start-idle='\"$posix/bin/start-idle\"'\nalias idle-engine='\"$posix/bin/idle-engine\"'\n$CLI_END_MARKER\n"
+}
+
+pub fn generate_ps_profile_block(idle_root: str) -> str {
+    let exe_path = std.path.join_in(.Windows, idle_root, "bin\\idle-engine.exe")
+    "$CLI_START_MARKER\n# I.D.L.E. - Intelligent Digital Launch Engine CLI Integration\nfunction idle {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\nfunction start-idle {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\nfunction idlex {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\nfunction idle-engine {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\n$CLI_END_MARKER\n"
+}
+
+priv fn upsert_profile_block(path: str, block: str) -> bool needs { std.sys.Fs } {
+    if (try std.path.parent_in(.Windows, path)).ok() is .Some(parent) {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+    }
+    let existing = if (std.sys.Fs.exists(path) ?? false) {
+        std.sys.Fs.read_text(path) ?? ""
+    } else {
+        ""
+    }
+    let updated = if existing.contains(CLI_START_MARKER) && existing.contains(CLI_END_MARKER) {
+        let s_idx = existing.find(CLI_START_MARKER) ?? 0
+        let e_idx = (existing.find(CLI_END_MARKER) ?? s_idx) + CLI_END_MARKER.len()
+        let before = existing[0..s_idx].trim()
+        let after = if e_idx <= existing.len() { existing[e_idx..existing.len()].trim() } else { "" }
+        if before.is_empty() && after.is_empty() {
+            block
+        } else if before.is_empty() {
+            "$block\n$after\n"
+        } else if after.is_empty() {
+            "$before\n\n$block"
+        } else {
+            "$before\n\n$block\n$after\n"
+        }
+    } else if existing.trim().is_empty() {
+        block
+    } else {
+        "${existing.trim()}\n\n$block"
+    }
+    (try std.sys.write_text(path, updated)).is_ok()
+}
+
+priv fn remove_profile_block(path: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let existing = std.sys.Fs.read_text(path) ?? ""
+    if !existing.contains(CLI_START_MARKER) || !existing.contains(CLI_END_MARKER) { return }
+    let s_idx = existing.find(CLI_START_MARKER) ?? 0
+    let e_idx = (existing.find(CLI_END_MARKER) ?? s_idx) + CLI_END_MARKER.len()
+    let before = existing[0..s_idx].trim()
+    let after = if e_idx <= existing.len() { existing[e_idx..existing.len()].trim() } else { "" }
+    let cleaned = if before.is_empty() { after }
+        else if after.is_empty() { before }
+        else { "$before\n$after" }
+    let final_text = if cleaned.is_empty() { "" } else { "$cleaned\n" }
+    let _ = (try std.sys.write_text(path, final_text)).is_ok()
+}
+
+pub fn install_cli_tools() -> (bool, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let actions: Vec<str> = []
+    let root = idle_engine.config.get_idle_root()
+    let bin_dir = get_bin_dir()
+
+    let cmd_content = generate_cmd_script(root)
+    let bash_content = generate_bash_script(root)
+    let names: [str; 4] = ["idle", "start-idle", "idlex", "idle-engine"]
+
+    for i in 0..4 {
+        let name = names[i]
+        let _ = (try std.sys.write_text(std.path.join_in(.Windows, bin_dir, "$name.cmd"), cmd_content)).is_ok()
+        let _ = (try std.sys.write_text(std.path.join_in(.Windows, bin_dir, "$name.bat"), cmd_content)).is_ok()
+        let _ = (try std.sys.write_text(std.path.join_in(.Windows, bin_dir, name), bash_content)).is_ok()
+    }
+    actions.push("Created command wrappers in $bin_dir (idle, start-idle, idlex, idle-engine)")
+
+    let local_app = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if !local_app.is_empty() {
+        let agy_bin = std.path.join_in(.Windows, local_app, "agy\\bin")
+        if (std.sys.Fs.exists(agy_bin) ?? false) {
+            for i in 0..4 {
+                let name = names[i]
+                let _ = (try std.sys.write_text(std.path.join_in(.Windows, agy_bin, "$name.cmd"), cmd_content)).is_ok()
+                let _ = (try std.sys.write_text(std.path.join_in(.Windows, agy_bin, "$name.bat"), cmd_content)).is_ok()
+                let _ = (try std.sys.write_text(std.path.join_in(.Windows, agy_bin, name), bash_content)).is_ok()
+            }
+            actions.push("Updated CLI wrappers in $agy_bin")
+        }
+    }
+
+    // Update User PATH directly via Windows Registry (zero PowerShell!)
+    let old_path = idle_engine.win32.get_user_path()
+    let bin_lower = std.text.ascii_lower_str(bin_dir)
+    if !std.text.ascii_lower_str(old_path).contains(bin_lower) {
+        let new_path = if old_path.is_empty() { bin_dir.clone() } else { "$bin_dir;$old_path" }
+        if idle_engine.win32.Win32.env_set_user_path(new_path) == 0 {
+            actions.push("Added $bin_dir to User PATH")
+        }
+    }
+
+    let ps_block = generate_ps_profile_block(root)
+    let ps_profiles = get_powershell_profile_paths()
+    let ps_count: u64 = 0
+    for i in 0..ps_profiles.len() {
+        if upsert_profile_block(ps_profiles[i], ps_block) {
+            ps_count += 1
+        }
+    }
+    actions.push("Configured PowerShell profiles in $ps_count locations")
+
+    let bash_block = generate_bash_profile_block(root)
+    let bash_profiles = get_bash_profile_paths()
+    let bash_count: u64 = 0
+    for i in 0..bash_profiles.len() {
+        if upsert_profile_block(bash_profiles[i], bash_block) {
+            bash_count += 1
+        }
+    }
+    if bash_count > 0 {
+        actions.push("Configured Bash profile aliases in $bash_count files")
+    }
+
+    (true, move actions)
+}
+
+pub fn uninstall_cli_tools() -> (bool, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let actions: Vec<str> = []
+    let bin_dir = get_bin_dir()
+    let names: [str; 4] = ["idle", "start-idle", "idlex", "idle-engine"]
+    let exts: [str; 3] = [".cmd", ".bat", ""]
+
+    for i in 0..4 {
+        for j in 0..3 {
+            let f = std.path.join_in(.Windows, bin_dir, "${names[i]}${exts[j]}")
+            if (std.sys.Fs.exists(f) ?? false) {
+                let _ = (try std.sys.Fs.remove(f)).is_ok()
+            }
+        }
+    }
+
+    let local_app = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if !local_app.is_empty() {
+        let agy_bin = std.path.join_in(.Windows, local_app, "agy\\bin")
+        if (std.sys.Fs.exists(agy_bin) ?? false) {
+            for i in 0..4 {
+                for j in 0..3 {
+                    let f = std.path.join_in(.Windows, agy_bin, "${names[i]}${exts[j]}")
+                    if (std.sys.Fs.exists(f) ?? false) {
+                        let _ = (try std.sys.Fs.remove(f)).is_ok()
+                    }
+                }
+            }
+        }
+    }
+
+    let old_path = idle_engine.win32.get_user_path()
+    let bin_key = idle_engine.config.normalize_path_key(bin_dir)
+    let parts = old_path.split(";")
+    let kept: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() && idle_engine.config.normalize_path_key(p) != bin_key {
+            kept.push(p.clone())
+        }
+    }
+    let _ = idle_engine.win32.Win32.env_set_user_path(std.text.join(kept, ";"))
+    actions.push("Removed bin directory from User PATH")
+
+    let ps_profiles = get_powershell_profile_paths()
+    for i in 0..ps_profiles.len() { remove_profile_block(ps_profiles[i]) }
+    let bash_profiles = get_bash_profile_paths()
+    for i in 0..bash_profiles.len() { remove_profile_block(bash_profiles[i]) }
+    actions.push("Removed profile function aliases and shortcuts")
+
+    (true, move actions)
+}
+
+pub fn is_cli_installed() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, idle_engine.win32.Win32 } {
+    let bin_dir = get_bin_dir()
+    (std.sys.Fs.exists(std.path.join_in(.Windows, bin_dir, "idle.cmd")) ?? false)
+        && (std.sys.Fs.exists(std.path.join_in(.Windows, bin_dir, "start-idle.cmd")) ?? false)
+        && (std.sys.Fs.exists(std.path.join_in(.Windows, bin_dir, "idle-engine.exe")) ?? false)
+}

@@ -1,0 +1,777 @@
+namespace idle_engine.tui
+
+@derive(Copy, Eq)
+priv enum ViewMode {
+    Dashboard
+    Apps
+    ConfirmChanges
+}
+
+priv struct SelectableApp {
+    name: str
+    target: str
+    category: str
+    app_type: idle_engine.state.AppType = .Executable
+    args: Vec<str> = []
+    is_enabled: bool = false
+    process_match: Option<str> = .None
+    working_directory: Option<str> = .None
+    delay_ms: u64 = 250
+    maximize: bool = true
+}
+
+pub struct TerminalHud {
+    pub config: idle_engine.config.IdleConfig
+    pub detector: idle_engine.detector.AudioDetector
+    pub executor: idle_engine.executor.LaunchExecutor
+    pub voice: idle_engine.voice.VoiceEngine
+    pub bus: idle_engine.events.EventBus
+    priv running: bool = true
+    priv view_mode: ViewMode = .Dashboard
+
+    priv current_peak: f64 = 0.0
+    priv current_rms: f64 = 0.0
+    priv current_crest: f64 = 1.0
+    priv current_speech_ratio: f64 = 0.0
+    priv last_impulse_ms: u64 = 0
+
+    priv logs: Vec<str> = []
+    priv scroll_offset: u64 = 0
+
+    priv catalog: Vec<SelectableApp> = []
+    priv app_cursor: u64 = 0
+    priv category_filter: str = "ALL"
+    priv app_feedback: str = ""
+    priv has_unsaved: bool = false
+    priv staged_added: Vec<str> = []
+    priv staged_removed: Vec<str> = []
+    priv staged_total: u64 = 0
+    priv cached_summary: str = ""
+    priv last_summary_ms: u64 = 0
+}
+
+pub fn TerminalHud.new(
+    move config: idle_engine.config.IdleConfig,
+    move detector: idle_engine.detector.AudioDetector,
+    move executor: idle_engine.executor.LaunchExecutor,
+    move voice: idle_engine.voice.VoiceEngine,
+    move bus: idle_engine.events.EventBus,
+) -> TerminalHud {
+    TerminalHud {
+        config: move config,
+        detector: move detector,
+        executor: move executor,
+        voice: move voice,
+        bus: move bus,
+    }
+}
+
+priv fn trunc(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars { return s.clone() }
+    if max_chars <= 3 {
+        let end = s.floor_char_boundary(max_chars)
+        return s[0..end].clone()
+    }
+    let end = s.floor_char_boundary(max_chars - 3)
+    "${s[0..end]}..."
+}
+
+priv fn pad_cell(s: str, width: u64) -> str {
+    let t = trunc(s, width)
+    let pad = if t.len() < width { width - t.len() } else { 0 }
+    if pad == 0 { return t }
+    let b = std.bytes.Bytes.new()
+    b.push_str(t)
+    for _ in 0..pad { b.push_byte(' ') }
+    b.to_str() ?? t
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    if count == 0 { return "" }
+    let b = std.bytes.Bytes.new()
+    for _ in 0..count { b.push_str(s) }
+    b.to_str() ?? ""
+}
+
+priv fn push_line(mut b: std.bytes.Bytes, row_text: str) {
+    b.push_str(row_text)
+    b.push_str("\x1b[K\r\n")
+}
+
+priv fn add_log(mut hud: TerminalHud, msg: str) needs { idle_engine.win32.Win32 } {
+    let secs = (idle_engine.win32.Win32.unix_ms() / 1000) % 86400
+    let hh = secs / 3600
+    let mm = (secs % 3600) / 60
+    let ss = secs % 60
+    let h_s = if hh < 10 { "0$hh" } else { "$hh" }
+    let m_s = if mm < 10 { "0$mm" } else { "$mm" }
+    let s_s = if ss < 10 { "0$ss" } else { "$ss" }
+    hud.logs.push("\x1b[2m$h_s:$m_s:$s_s\x1b[0m $msg")
+    if hud.scroll_offset > 0 { hud.scroll_offset += 1 }
+    if hud.logs.len() > 300 {
+        let kept: Vec<str> = [hud.logs[i].clone() for i in 1..hud.logs.len()]
+        hud.logs = move kept
+    }
+}
+
+priv fn refresh_catalog(mut hud: TerminalHud) needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let scanned = idle_engine.discovery.scan_installed_apps()
+    let cat_items: Vec<SelectableApp> = []
+    let seen_names: Vec<str> = []
+    let seen_targets: Vec<str> = []
+
+    for i in 0..hud.config.apps.len() {
+        let app = hud.config.apps[i]
+        let nk = std.text.ascii_lower_str(app.name.trim())
+        let tk = std.text.ascii_lower_str(app.target.trim())
+        if seen_names.contains(nk) { continue }
+        seen_names.push(nk.clone())
+        let is_pwa = idle_engine.discovery.extract_pwa_app_id(app.args.view_of()) is .Some(_)
+            || !idle_engine.discovery.extract_pwa_url(app.args.view_of()).is_empty()
+        if !is_pwa { seen_targets.push(tk.clone()) }
+
+        let category = "Configured"
+        for j in 0..scanned.len() {
+            if std.text.ascii_lower_str(scanned[j].target) == tk || std.text.ascii_lower_str(scanned[j].name) == nk {
+                category = scanned[j].category.clone()
+                break
+            }
+        }
+        if is_pwa && category == "Configured" {
+            category = "Web App (PWA)"
+        }
+        let pm = idle_engine.discovery.resolve_process_match(app.target, app.args.view_of()) ?? app.process_match.clone().unwrap_or("")
+        let pm_opt: Option<str> = if pm.is_empty() { .None } else { .Some(pm) }
+
+        cat_items.push(SelectableApp {
+            name: app.name.clone(),
+            target: app.target.clone(),
+            category: category,
+            app_type: app.app_type,
+            args: app.args.clone(),
+            is_enabled: app.enabled,
+            process_match: pm_opt,
+            working_directory: app.working_directory.clone(),
+            delay_ms: app.delay_ms,
+            maximize: app.maximize,
+        })
+    }
+
+    for i in 0..scanned.len() {
+        let s = scanned[i]
+        let nk = std.text.ascii_lower_str(s.name.trim())
+        let tk = std.text.ascii_lower_str(s.target.trim())
+        let allow_dup_target = s.is_pwa || nk == "google chrome" || nk == "microsoft edge" || nk == "firefox"
+        if !seen_names.contains(nk) && (!seen_targets.contains(tk) || allow_dup_target) {
+            seen_names.push(nk)
+            if !s.is_pwa { seen_targets.push(tk) }
+            let is_zed = idle_engine.config.is_zed_exe(s.target)
+            let args: Vec<str> = if is_zed { [] } else { s.args.clone() }
+            let wd: Option<str> = if is_zed { .None } else { s.working_dir.clone() }
+            let pm = idle_engine.discovery.resolve_process_match(s.target, args.view_of())
+            cat_items.push(SelectableApp {
+                name: s.name.clone(),
+                target: s.target.clone(),
+                category: s.category.clone(),
+                app_type: s.app_type,
+                args: move args,
+                is_enabled: false,
+                process_match: pm,
+                working_directory: wd,
+                delay_ms: 250,
+                maximize: true,
+            })
+        }
+    }
+
+    hud.catalog = move cat_items
+    hud.has_unsaved = false
+}
+
+priv fn filtered_indices(hud: TerminalHud) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let f = std.text.ascii_upper_str(hud.category_filter)
+    for i in 0..hud.catalog.len() {
+        let item = hud.catalog[i]
+        let keep = if f == "ALL" { true }
+            else if f == "CHECKED ONLY" { item.is_enabled }
+            else { std.text.ascii_upper_str(item.category) == f }
+        if keep { out.push(i) }
+    }
+    out
+}
+
+priv fn cycle_filter(mut hud: TerminalHud) {
+    let filters: [str; 9] = [
+        "ALL",
+        "CHECKED ONLY",
+        "DEVELOPER / IDE",
+        "WEB APP (PWA)",
+        "WEB BROWSER",
+        "COMMUNICATION",
+        "PRODUCTIVITY & OFFICE",
+        "DESIGN & MEDIA",
+        "APPLICATION",
+    ]
+    let cur = std.text.ascii_upper_str(hud.category_filter)
+    let next_idx: u64 = 0
+    for i in 0..9 {
+        if filters[i] == cur {
+            next_idx = (i + 1) % 9
+            break
+        }
+    }
+    hud.category_filter = filters[next_idx].clone()
+    hud.app_cursor = 0
+}
+
+priv fn toggle_selected(mut hud: TerminalHud) {
+    let indices = filtered_indices(hud)
+    if indices.is_empty() || hud.app_cursor >= indices.len() { return }
+    let real_idx = indices[hud.app_cursor]
+    hud.catalog[real_idx].is_enabled = !hud.catalog[real_idx].is_enabled
+    hud.has_unsaved = true
+    let badge = if hud.catalog[real_idx].is_enabled {
+        "\x1b[1;32mCHECKED\x1b[0m"
+    } else {
+        "\x1b[2mUNCHECKED\x1b[0m"
+    }
+    hud.app_feedback = "Staged: ${hud.catalog[real_idx].name} -> $badge (Press ENTER to confirm)"
+}
+
+priv fn prepare_confirmation(mut hud: TerminalHud) needs { idle_engine.win32.Win32 } {
+    let prev: Vec<str> = [a.name.clone() for a in hud.config.apps if a.enabled]
+    let staged: Vec<str> = [c.name.clone() for c in hud.catalog if c.is_enabled]
+    let added: Vec<str> = [s.clone() for s in staged if !prev.contains(s)]
+    let removed: Vec<str> = [p.clone() for p in prev if !staged.contains(p)]
+    if added.is_empty() && removed.is_empty() {
+        hud.view_mode = .Dashboard
+        hud.app_feedback = ""
+        add_log(mut hud, "\x1b[2mNo workspace changes to apply. Returned to Dashboard.\x1b[0m")
+        return
+    }
+    hud.staged_total = staged.len()
+    hud.staged_added = move added
+    hud.staged_removed = move removed
+    hud.view_mode = .ConfirmChanges
+}
+
+priv fn confirm_and_save(mut hud: TerminalHud) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let new_apps: Vec<idle_engine.config.AppTargetConfig> = []
+    let saved_keys: Vec<str> = []
+    for i in 0..hud.catalog.len() {
+        let item = hud.catalog[i]
+        if !item.is_enabled { continue }
+        let nk = std.text.ascii_lower_str(item.name.trim())
+        if saved_keys.contains(nk) { continue }
+        saved_keys.push(nk.clone())
+
+        let is_zed = idle_engine.config.is_zed_exe(item.target)
+        let args: Vec<str> = if is_zed { [] } else { item.args.clone() }
+        let wd: Option<str> = if is_zed { .None } else { item.working_directory.clone() }
+        let pm = idle_engine.discovery.resolve_process_match(item.target, args.view_of())
+
+        new_apps.push(idle_engine.config.AppTargetConfig {
+            name: item.name.clone(),
+            target: item.target.clone(),
+            app_type: item.app_type,
+            args: move args,
+            enabled: true,
+            delay_ms: item.delay_ms,
+            process_match: pm,
+            working_directory: wd,
+            maximize: item.maximize,
+        })
+    }
+    hud.config.apps = new_apps.clone()
+    hud.config.save_to_file()
+    hud.executor.apps = move new_apps
+    hud.executor.refresh_pwa_cache()
+    hud.has_unsaved = false
+    hud.last_summary_ms = 0
+
+    let parts: Vec<str> = []
+    if !hud.staged_added.is_empty() {
+        parts.push("+Added: ${std.text.join(hud.staged_added, ", ")}")
+    }
+    if !hud.staged_removed.is_empty() {
+        parts.push("-Removed: ${std.text.join(hud.staged_removed, ", ")}")
+    }
+    let diff = if parts.is_empty() { "Updated" } else { std.text.join(parts, " | ") }
+    add_log(mut hud, "\x1b[1;32mSaved workspace (${hud.staged_total} apps active): $diff\x1b[0m")
+    hud.view_mode = .Dashboard
+}
+
+priv fn drain_events(mut hud: TerminalHud) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let events = hud.bus.drain()
+    for i in 0..events.len() {
+        match events[i] {
+            .AudioFrame { metrics, raw_peak } => {
+                hud.current_peak = raw_peak
+                hud.current_rms = metrics.rms
+                hud.current_crest = metrics.crest_factor
+                hud.current_speech_ratio = metrics.speech_ratio
+                if metrics.is_transient {
+                    hud.last_impulse_ms = metrics.timestamp_ms
+                }
+            },
+            .ClapDetected { clap_index, pattern, peak, crest_factor, timestamp_ms: _ } => {
+                let desc = if pattern == "SINGLE_CLAP" {
+                    "Single Clap TRIGGERED"
+                } else if clap_index == 1 {
+                    "Double Clap 1/2"
+                } else {
+                    "Double Clap 2/2 CONFIRMED"
+                }
+                add_log(mut hud, "\x1b[1;33mCLAP #$clap_index\x1b[0m ($desc) Peak=${fmt2(peak)}, Crest=${fmt1(crest_factor)}")
+            },
+            .VoiceKeywordDetected { keyword, confidence, timestamp_ms: _ } => {
+                let pct = (confidence * 100.0).to_u64()
+                add_log(mut hud, "\x1b[1;36mKEYWORD MATCH:\x1b[0m \"$keyword\" (Confidence: $pct%)")
+            },
+            .LaunchTriggered { trigger_source, timestamp_ms: _ } => {
+                add_log(mut hud, "\x1b[1;36mPROTOCOL FIRED\x1b[0m via $trigger_source! Launching workspace apps...")
+                hud.voice.play_activation_sequence()
+                let results = hud.executor.launch_all(false)
+                for j in 0..results.len() {
+                    let r = results[j]
+                    let dot = if r.success { "\x1b[32m*\x1b[0m" } else { "\x1b[31m!\x1b[0m" }
+                    add_log(mut hud, "  $dot ${r.app_name} [${j + 1}/${results.len()}]: ${r.message}")
+                }
+                hud.detector.trigger_cooldown(mut hud.bus)
+                hud.last_summary_ms = 0
+            },
+            .StateChanged { old_state, new_state, reason } => {
+                add_log(mut hud, "\x1b[2mState:\x1b[0m ${old_state.as_str()} -> \x1b[1m${new_state.as_str()}\x1b[0m ($reason)")
+            },
+            .LaunchProgress { app_name, status, index, total, error } => {
+                let dot = if error is .None { "\x1b[32m*\x1b[0m" } else { "\x1b[31m!\x1b[0m" }
+                add_log(mut hud, "  $dot $app_name [$index/$total]: $status")
+            },
+        }
+    }
+}
+
+priv fn fmt2(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = (a * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let f_s = if frac < 10 { "0$frac" } else { "$frac" }
+    if neg { "-$whole.$f_s" } else { "$whole.$f_s" }
+}
+
+priv fn fmt1(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = (a * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    if neg { "-$whole.$frac" } else { "$whole.$frac" }
+}
+
+priv fn fmt3(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = (a * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let f_s = if frac < 10 { "00$frac" } else if frac < 100 { "0$frac" } else { "$frac" }
+    if neg { "-$whole.$f_s" } else { "$whole.$f_s" }
+}
+
+priv fn vu_bar(level: f64, thresh: f64, width: u64) -> str {
+    let clamped = std.f64.clamp(level, 0.0, 1.0)
+    let fill = (clamped * width.to_f64()).to_u64()
+    let t_pos = (std.f64.clamp(thresh, 0.0, 1.0) * width.to_f64()).to_u64()
+    let b = std.bytes.Bytes.new()
+    for i in 0..width {
+        if i == t_pos {
+            b.push_str("\x1b[1;31m|\x1b[0m")
+        } else if i < fill {
+            if i * 10 > width * 7 { b.push_str("\x1b[31m#\x1b[0m") }
+            else if i * 10 > width * 4 { b.push_str("\x1b[33m#\x1b[0m") }
+            else { b.push_str("\x1b[32m#\x1b[0m") }
+        } else {
+            b.push_str("\x1b[2m.\x1b[0m")
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn app_summary(mut hud: TerminalHud) -> str needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let now = idle_engine.win32.Win32.now_ms()
+    if !hud.cached_summary.is_empty() && now >= hud.last_summary_ms && now - hud.last_summary_ms < 1500 {
+        return hud.cached_summary.clone()
+    }
+    let active: u64 = 0
+    let inactive: Vec<str> = []
+    for i in 0..hud.config.apps.len() {
+        let app = hud.config.apps[i]
+        if !app.enabled { continue }
+        if hud.executor.is_app_running(app) {
+            active += 1
+        } else {
+            inactive.push(app.name.clone())
+        }
+    }
+    let s = if inactive.is_empty() {
+        "\x1b[1;32m$active Running (All Active)\x1b[0m"
+    } else {
+        let names = trunc(std.text.join(inactive, ", "), 28)
+        "\x1b[1;32m$active Running\x1b[0m, \x1b[33m${inactive.len()} Inactive\x1b[0m (\x1b[2m$names\x1b[0m)"
+    }
+    hud.cached_summary = s.clone()
+    hud.last_summary_ms = now
+    s
+}
+
+priv fn render_dashboard(mut hud: TerminalHud, cols: u64, rows: u64) -> str needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let b = std.bytes.Bytes.new()
+    let inner_w = if cols > 4 { cols - 2 } else { 40 }
+    let rule = repeat_str("=", inner_w)
+    let thin = repeat_str("-", inner_w)
+
+    b.push_str("\x1b[H")
+    push_line(mut b, "\x1b[1;36m+$rule+\x1b[0m")
+    push_line(mut b, "\x1b[1;36m|  I.D.L.E. - INTELLIGENT DIGITAL LAUNCH ENGINE  |  Native Blood Engine\x1b[0m")
+    push_line(mut b, "\x1b[1;36m+$rule+\x1b[0m")
+
+    let now = idle_engine.win32.Win32.now_ms()
+    let flash = if now >= hud.last_impulse_ms && now - hud.last_impulse_ms < 250 {
+        " \x1b[1;31m! CLAP IMPULSE !\x1b[0m"
+    } else {
+        ""
+    }
+    let is_voice = hud.current_peak > 0.05 && hud.current_speech_ratio > 1.0
+    let anti = if is_voice { "\x1b[1;33mVoice Listening\x1b[0m" } else { "\x1b[32mReady\x1b[0m" }
+    let bar = vu_bar(hud.current_peak, hud.detector.status.peak_threshold, 22)
+
+    push_line(mut b, "\x1b[1;32m-- Acoustic Signal & Anti-Voice ----------------------------------------\x1b[0m")
+    push_line(mut b, "  Input Level : [$bar]$flash")
+    push_line(mut b, "  Peak Level  : ${fmt2(hud.current_peak)}  (Threshold: \x1b[1;31m${fmt2(hud.detector.status.peak_threshold)}\x1b[0m)  |  RMS: ${fmt3(hud.current_rms)} (Noise: ${fmt3(hud.detector.status.baseline_noise_rms)})")
+    push_line(mut b, "  Crest Ratio : ${fmt1(hud.current_crest)}   (Threshold: ${fmt1(hud.detector.status.crest_threshold)})  |  Anti-Speech: $anti (Ratio: ${fmt1(hud.current_speech_ratio)})")
+
+    let state_disp = match hud.detector.status.state {
+        .Idle => "\x1b[2mIDLE (Paused)\x1b[0m",
+        .Listening => "\x1b[1;32m* LISTENING\x1b[0m",
+        .ClapPending => "\x1b[1;33m! CLAP 1 (Clap again!)\x1b[0m",
+        .Launching => "\x1b[1;36m> LAUNCHING WORKSPACE\x1b[0m",
+        .Cooldown => "\x1b[1;35m~ COOLDOWN (Safety guard)\x1b[0m",
+        .Calibrating => "\x1b[1;34m# CALIBRATING (Measuring room)\x1b[0m",
+        .Paused => if hud.detector.status.input_device_index is .None {
+            "\x1b[1;33m|| WAITING FOR MIC\x1b[0m"
+        } else {
+            "\x1b[33m|| PAUSED\x1b[0m"
+        },
+    }
+    let mode_disp = match hud.detector.status.trigger_mode {
+        .Hybrid => "\x1b[1;32mHYBRID (Clap & Voice)\x1b[0m",
+        .VoiceOnly => "\x1b[1;33mVOICE ONLY (Coffee Shop)\x1b[0m",
+        .ClapOnly => "\x1b[1;36mCLAP ONLY\x1b[0m",
+    }
+    let summary = app_summary(mut hud)
+    let kws = std.text.join(hud.config.keywords.keywords, ", ")
+
+    push_line(mut b, "\x1b[1;36m-- Live System Status --------------------------------------------------\x1b[0m")
+    push_line(mut b, "  State       : $state_disp   |   Mode: $mode_disp")
+    push_line(mut b, "  Mic Device  : ${hud.detector.status.input_device_name}   |   Pattern: \x1b[1;36m${hud.config.audio.pattern.as_str()}\x1b[0m")
+    push_line(mut b, "  Keywords    : $kws")
+    push_line(mut b, "  Triggers    : \x1b[1;33m${hud.detector.status.clap_count_session}\x1b[0m claps, \x1b[1;36m${hud.detector.status.voice_trigger_count}\x1b[0m voice   |   Apps: $summary")
+
+    // Event log panel fills remaining terminal height
+    let fixed_rows: u64 = 14
+    let log_rows = if rows > fixed_rows { rows - fixed_rows } else { 4 }
+    let total = hud.logs.len()
+    let max_off = if total > log_rows { total - log_rows } else { 0 }
+    if hud.scroll_offset > max_off { hud.scroll_offset = max_off }
+    let end_idx = total - hud.scroll_offset
+    let start_idx = if end_idx > log_rows { end_idx - log_rows } else { 0 }
+
+    let scroll_tag = if hud.scroll_offset > 0 {
+        "\x1b[1;33mScrolled (${start_idx + 1}-$end_idx of $total)\x1b[0m"
+    } else {
+        "\x1b[2mLive ($total events)\x1b[0m"
+    }
+    push_line(mut b, "\x1b[1;34m-- Event Stream & Telemetry ($scroll_tag) ------------------------------\x1b[0m")
+
+    if total == 0 {
+        push_line(mut b, "  \x1b[2mAwaiting impulses or keywords... (Clap or say \"wake up\" / \"les gro\")\x1b[0m")
+        for _ in 1..log_rows { push_line(mut b, "") }
+    } else {
+        let shown: u64 = 0
+        for i in start_idx..end_idx {
+            push_line(mut b, "  ${hud.logs[i]}")
+            shown += 1
+        }
+        while shown < log_rows {
+            push_line(mut b, "")
+            shown += 1
+        }
+    }
+
+    push_line(mut b, "\x1b[2m$thin\x1b[0m")
+    b.push_str("\x1b[1;36m[T]\x1b[0m Test | \x1b[1;36m[C]\x1b[0m Calib | \x1b[1;36m[M]\x1b[0m Mode | \x1b[1;36m[A]\x1b[0m Apps | \x1b[1;36m[P]\x1b[0m Pattern | \x1b[1;36m[R]\x1b[0m Reset | \x1b[1;36m[+/-]\x1b[0m Sens | \x1b[1;36m[Up/Dn]\x1b[0m Scroll | \x1b[1;36m[Q]\x1b[0m Quit\x1b[K")
+    b.push_str("\x1b[J")
+    b.to_str() ?? ""
+}
+
+priv fn render_apps(mut hud: TerminalHud, cols: u64, rows: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let indices = filtered_indices(hud)
+    let total = indices.len()
+    let max_vis = if rows > 9 { rows - 9 } else { 4 }
+
+    if total > 0 {
+        if hud.app_cursor >= total { hud.app_cursor = total - 1 }
+    } else {
+        hud.app_cursor = 0
+    }
+
+    let half = max_vis / 2
+    let start = if hud.app_cursor > half { hud.app_cursor - half } else { 0 }
+    if total > max_vis && start + max_vis > total {
+        start = total - max_vis
+    }
+    let end = std.num.min(total, start + max_vis)
+
+    let staged_count: u64 = 0
+    for i in 0..hud.catalog.len() {
+        if hud.catalog[i].is_enabled { staged_count += 1 }
+    }
+    let badge = if hud.has_unsaved {
+        "\x1b[1;33m$staged_count Selected \x1b[1;31m*UNSAVED (Press ENTER)*\x1b[0m"
+    } else {
+        "\x1b[1;32m${hud.config.apps.len()} Active in Workspace (Saved)\x1b[0m"
+    }
+
+    let col_state: u64 = 9
+    let col_name: u64 = 24
+    let col_cat: u64 = 20
+    let used = 4 + col_state + col_name + col_cat + 6
+    let col_path: u64 = if cols > used + 12 { cols - used } else { 20 }
+
+    b.push_str("\x1b[H")
+    push_line(mut b, "\x1b[1;36m=== I.D.L.E. APPLICATION SELECTOR | Filter: [${hud.category_filter}] | $badge ===\x1b[0m")
+    push_line(mut b, "  Selectable Applications (${hud.app_cursor + 1}/$total)  ${hud.app_feedback}")
+    push_line(mut b, "    ${pad_cell("State", col_state)}  ${pad_cell("Application Name", col_name)}  ${pad_cell("Category", col_cat)}  ${pad_cell("Target Path", col_path)}")
+    push_line(mut b, repeat_str("-", if cols > 2 { cols - 2 } else { 60 }))
+
+    let drawn: u64 = 0
+    for pos in start..end {
+        let item = hud.catalog[indices[pos]]
+        let is_cur = pos == hud.app_cursor
+        let ptr = if is_cur { "\x1b[1;33m>\x1b[0m" } else { " " }
+        let st = if item.is_enabled { "\x1b[1;32m[X] ON  \x1b[0m" } else { "\x1b[2m[ ] OFF \x1b[0m" }
+        let name_col = if is_cur { "\x1b[1;33m${pad_cell(item.name, col_name)}\x1b[0m" }
+            else if item.is_enabled { "\x1b[1m${pad_cell(item.name, col_name)}\x1b[0m" }
+            else { pad_cell(item.name, col_name) }
+        push_line(mut b, "  $ptr $st   $name_col  \x1b[36m${pad_cell(item.category, col_cat)}\x1b[0m  \x1b[2m${pad_cell(item.target, col_path)}\x1b[0m")
+        drawn += 1
+    }
+    while drawn < max_vis {
+        push_line(mut b, "")
+        drawn += 1
+    }
+    push_line(mut b, repeat_str("-", if cols > 2 { cols - 2 } else { 60 }))
+    b.push_str("\x1b[1;36m[Up/Dn]\x1b[0m Nav | \x1b[1;33m[SPACE]\x1b[0m Toggle | \x1b[1;32m[ENTER]\x1b[0m Confirm | \x1b[1;33m[TAB]\x1b[0m Filter | \x1b[1;35m[R]\x1b[0m Reset | \x1b[1;36m[ESC/A]\x1b[0m Back | \x1b[1;31m[Q]\x1b[0m Quit\x1b[K\x1b[J")
+    b.to_str() ?? ""
+}
+
+priv fn render_confirm(hud: TerminalHud) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("\x1b[H")
+    push_line(mut b, "\x1b[1;36m=== I.D.L.E. CONFIRM WORKSPACE CHANGES ===\x1b[0m")
+    push_line(mut b, "")
+    push_line(mut b, "  Review the applications to update in idle_config.yaml:")
+    push_line(mut b, "")
+    if !hud.staged_added.is_empty() {
+        push_line(mut b, "  \x1b[1;32m+ ADD TO WORKSPACE (${hud.staged_added.len()}):\x1b[0m")
+        for i in 0..hud.staged_added.len() {
+            push_line(mut b, "     * ${hud.staged_added[i]}")
+        }
+        push_line(mut b, "")
+    }
+    if !hud.staged_removed.is_empty() {
+        push_line(mut b, "  \x1b[1;31m- REMOVE FROM WORKSPACE (${hud.staged_removed.len()}):\x1b[0m")
+        for i in 0..hud.staged_removed.len() {
+            push_line(mut b, "     * ${hud.staged_removed[i]}")
+        }
+        push_line(mut b, "")
+    }
+    push_line(mut b, "  Total Active Workspace Apps: \x1b[1;32m${hud.staged_total}\x1b[0m")
+    push_line(mut b, "")
+    b.push_str("  \x1b[1;32m[ENTER]\x1b[0m Confirm & Apply  |  \x1b[1;31m[ESC]\x1b[0m Cancel  |  \x1b[1;31m[Q]\x1b[0m Quit\x1b[K\x1b[J")
+    b.to_str() ?? ""
+}
+
+priv fn handle_keys(mut hud: TerminalHud) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    loop (n: u64 = 0) {
+        if n >= 32 { break }
+        let k = idle_engine.win32.Win32.console_poll_key()
+        if k == idle_engine.win32.KEY_NONE { break }
+
+        if k == idle_engine.win32.KEY_CTRL_C {
+            hud.running = false
+            break
+        }
+
+        match hud.view_mode {
+            .ConfirmChanges => {
+                if k == idle_engine.win32.KEY_ENTER {
+                    confirm_and_save(mut hud)
+                } else if k == idle_engine.win32.KEY_ESC || k == 'a' || k == 'A' {
+                    hud.view_mode = .Apps
+                    hud.app_feedback = "Changes not saved. Continue editing."
+                } else if k == 'q' || k == 'Q' {
+                    hud.running = false
+                }
+            },
+            .Apps => {
+                let indices = filtered_indices(hud)
+                let max_idx = if indices.len() > 0 { indices.len() - 1 } else { 0 }
+                if k == idle_engine.win32.KEY_UP || k == 'k' || k == 'K' || k == 'w' || k == 'W' {
+                    if hud.app_cursor > 0 { hud.app_cursor -= 1 }
+                } else if k == idle_engine.win32.KEY_DOWN || k == 'j' || k == 'J' || k == 's' || k == 'S' {
+                    hud.app_cursor = std.num.min(max_idx, hud.app_cursor + 1)
+                } else if k == idle_engine.win32.KEY_PGUP {
+                    hud.app_cursor = if hud.app_cursor > 8 { hud.app_cursor - 8 } else { 0 }
+                } else if k == idle_engine.win32.KEY_PGDN {
+                    hud.app_cursor = std.num.min(max_idx, hud.app_cursor + 8)
+                } else if k == idle_engine.win32.KEY_HOME {
+                    hud.app_cursor = 0
+                } else if k == idle_engine.win32.KEY_END {
+                    hud.app_cursor = max_idx
+                } else if k == idle_engine.win32.KEY_SPACE {
+                    toggle_selected(mut hud)
+                } else if k == idle_engine.win32.KEY_ENTER {
+                    prepare_confirmation(mut hud)
+                } else if k == idle_engine.win32.KEY_TAB {
+                    cycle_filter(mut hud)
+                } else if k == idle_engine.win32.KEY_ESC || k == 'a' || k == 'A' {
+                    hud.view_mode = .Dashboard
+                    hud.app_feedback = ""
+                    add_log(mut hud, "\x1b[1;32mReturned to Live Telemetry Dashboard.\x1b[0m")
+                } else if k == 'r' || k == 'R' {
+                    hud.executor.reset_session()
+                    hud.last_summary_ms = 0
+                    hud.app_feedback = "App session guard reset."
+                    add_log(mut hud, "\x1b[1;32mApp session guard reset. All apps re-armed.\x1b[0m")
+                } else if k == 'q' || k == 'Q' {
+                    hud.running = false
+                }
+            },
+            .Dashboard => {
+                if k == idle_engine.win32.KEY_UP {
+                    hud.scroll_offset += 3
+                } else if k == idle_engine.win32.KEY_DOWN {
+                    hud.scroll_offset = if hud.scroll_offset > 3 { hud.scroll_offset - 3 } else { 0 }
+                } else if k == idle_engine.win32.KEY_PGUP {
+                    hud.scroll_offset += 10
+                } else if k == idle_engine.win32.KEY_PGDN {
+                    hud.scroll_offset = if hud.scroll_offset > 10 { hud.scroll_offset - 10 } else { 0 }
+                } else if k == idle_engine.win32.KEY_HOME {
+                    hud.scroll_offset = if hud.logs.len() > 5 { hud.logs.len() - 5 } else { 0 }
+                } else if k == idle_engine.win32.KEY_END {
+                    hud.scroll_offset = 0
+                } else if k == 'k' || k == 'K' || k == 'w' || k == 'W' {
+                    hud.scroll_offset += 1
+                } else if k == 'j' || k == 'J' || k == 's' || k == 'S' {
+                    if hud.scroll_offset > 0 { hud.scroll_offset -= 1 }
+                } else if k == 'q' || k == 'Q' {
+                    hud.running = false
+                } else if k == 'a' || k == 'A' {
+                    refresh_catalog(mut hud)
+                    hud.view_mode = .Apps
+                    hud.app_cursor = 0
+                    hud.app_feedback = ""
+                } else if k == 't' || k == 'T' {
+                    add_log(mut hud, "\x1b[1;32mManual Launch Triggered via Keyboard [T]\x1b[0m")
+                    hud.bus.publish(.LaunchTriggered {
+                        trigger_source: "KEYBOARD_TEST",
+                        timestamp_ms: idle_engine.win32.Win32.now_ms(),
+                    })
+                } else if k == 'm' || k == 'M' {
+                    let next_mode = hud.detector.status.trigger_mode.next()
+                    hud.detector.set_trigger_mode(next_mode)
+                    hud.config.keywords.trigger_mode = next_mode
+                    hud.config.save_to_file()
+                    add_log(mut hud, "Trigger Mode switched to \x1b[1;33m${next_mode.as_str()}\x1b[0m")
+                } else if k == 'r' || k == 'R' {
+                    hud.executor.reset_session()
+                    hud.last_summary_ms = 0
+                    add_log(mut hud, "\x1b[1;32mApp session guard reset. All apps re-armed for next trigger.\x1b[0m")
+                } else if k == 'c' || k == 'C' {
+                    add_log(mut hud, "\x1b[1;34mStarting room noise calibration (remain quiet for 1.5s)...\x1b[0m")
+                    if hud.detector.calibrate_sync(mut hud.bus) {
+                        hud.config.audio.peak_threshold = hud.detector.status.peak_threshold
+                        hud.config.audio.crest_threshold = hud.detector.status.crest_threshold
+                        hud.config.save_to_file()
+                        add_log(mut hud, "\x1b[1;34mCalibration completed:\x1b[0m Peak=${fmt2(hud.detector.status.peak_threshold)}, Crest=${fmt1(hud.detector.status.crest_threshold)}")
+                    } else {
+                        add_log(mut hud, "\x1b[1;31mCalibration skipped: No active microphone detected.\x1b[0m")
+                    }
+                } else if k == 'p' || k == 'P' {
+                    hud.config.audio.pattern = if hud.config.audio.pattern is .DoubleClap { .SingleClap } else { .DoubleClap }
+                    hud.detector.config.pattern = hud.config.audio.pattern
+                    hud.config.save_to_file()
+                    add_log(mut hud, "Trigger pattern switched to \x1b[1;36m${hud.config.audio.pattern.as_str()}\x1b[0m")
+                } else if k == '+' || k == '=' {
+                    let nt = std.f64.max(0.04, hud.detector.status.peak_threshold - 0.02)
+                    hud.detector.status.peak_threshold = nt
+                    hud.config.audio.peak_threshold = nt
+                    hud.config.save_to_file()
+                    add_log(mut hud, "Sensitivity increased: Peak threshold = \x1b[1;31m${fmt2(nt)}\x1b[0m")
+                } else if k == '-' || k == '_' {
+                    let nt = hud.detector.status.peak_threshold + 0.02
+                    hud.detector.status.peak_threshold = nt
+                    hud.config.audio.peak_threshold = nt
+                    hud.config.save_to_file()
+                    add_log(mut hud, "Sensitivity decreased: Peak threshold = \x1b[1;31m${fmt2(nt)}\x1b[0m")
+                }
+            },
+        }
+        continue(n + 1)
+    }
+}
+
+pub fn TerminalHud.run(mut hud: TerminalHud) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    idle_engine.win32.Win32.console_enter_raw()
+    defer idle_engine.win32.Win32.console_leave_raw()
+
+    hud.detector.start(mut hud.bus)
+    if hud.detector.status.state is .Listening {
+        add_log(mut hud, "\x1b[1;32mI.D.L.E. Engine Online & Listening (Native Blood)\x1b[0m")
+    } else {
+        add_log(mut hud, "\x1b[1;33mI.D.L.E. Online (No Microphone Detected - waiting; [T] Test still active)\x1b[0m")
+    }
+    add_log(mut hud, "Mode: ${hud.detector.status.trigger_mode.as_str()} | Pattern: ${hud.config.audio.pattern.as_str()} | Mic: ${hud.detector.status.input_device_name}")
+    add_log(mut hud, "Voice Keywords Active: ${std.text.join(hud.config.keywords.keywords, ", ")}")
+
+    let last_draw_ms: u64 = 0
+    while hud.running {
+        hud.detector.poll(mut hud.bus)
+        drain_events(mut hud)
+        handle_keys(mut hud)
+
+        let now = idle_engine.win32.Win32.now_ms()
+        if last_draw_ms == 0 || (now >= last_draw_ms && now - last_draw_ms >= 50) {
+            last_draw_ms = now
+            let cols_i: i32 = 100
+            let rows_i: i32 = 30
+            idle_engine.win32.Win32.console_size(mut cols_i, mut rows_i)
+            let cols = std.num.max(cols_i, 40).to_u64()
+            let rows = std.num.max(rows_i, 12).to_u64()
+            let frame = match hud.view_mode {
+                .Dashboard => render_dashboard(mut hud, cols, rows),
+                .Apps => render_apps(mut hud, cols, rows),
+                .ConfirmChanges => render_confirm(hud),
+            }
+            idle_engine.win32.Win32.console_write(frame)
+        }
+        idle_engine.win32.Win32.sleep_ms(16)
+    }
+
+    hud.detector.stop(mut hud.bus)
+}

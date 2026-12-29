@@ -1,0 +1,638 @@
+namespace idle_engine.discovery
+
+pub struct DiscoveredApp {
+    pub name: str
+    pub target: str
+    pub category: str = "Application"
+    pub app_type: idle_engine.state.AppType = .Executable
+    pub args: Vec<str> = []
+    pub working_dir: Option<str> = .None
+    pub source: str = "Start Menu"
+    pub is_pwa: bool = false
+}
+
+pub struct InstalledPwa {
+    pub name: str
+    pub browser: str
+    pub target: str
+    pub args: Vec<str>
+    pub working_dir: str
+    pub app_id: str
+    pub url: str
+    pub priority: u64
+}
+
+pub fn resolve_process_match(target: str, args: [str]) -> Option<str> {
+    let target_lower = std.text.ascii_lower_str(target)
+
+    // Squirrel updater launchers (e.g. Discord, Slack)
+    if target_lower.ends_with("update.exe") {
+        for i in 0..args.len() {
+            let a = std.text.ascii_lower_str(args[i].trim())
+            if a == "--processstart" && i + 1 < args.len() {
+                let cand = args[i + 1].trim()
+                if std.text.ascii_lower_str(cand).ends_with(".exe") {
+                    return .Some(cand.clone())
+                }
+            } else if a.ends_with(".exe") && !a.ends_with("update.exe") {
+                return .Some(path_basename(args[i]))
+            }
+        }
+    }
+
+    // Firefox Web Apps (-taskbar-tab) rely on PWA window/cmdline detection, not firefox.exe
+    for i in 0..args.len() {
+        let a = std.text.ascii_lower_str(args[i].trim())
+        if a == "-taskbar-tab" || a.starts_with("--app-id=") || a.starts_with("--app=") {
+            return .None
+        }
+    }
+
+    if target_lower.ends_with(".exe") {
+        let base = path_basename(target)
+        let base_lower = std.text.ascii_lower_str(base)
+        if base_lower == "chrome.exe" || base_lower == "chrome_proxy.exe"
+            || base_lower == "msedge.exe" || base_lower == "msedge_proxy.exe"
+            || base_lower == "brave.exe" || base_lower == "brave_proxy.exe" {
+            return .None
+        }
+        return .Some(base)
+    }
+
+    .None
+}
+
+pub fn path_basename(path: str) -> str {
+    let norm = path.replace("/", "\\")
+    let last: u64 = 0
+    let found = false
+    for i in 0..norm.len() {
+        if norm.byte(i) == '\\' {
+            last = i + 1
+            found = true
+        }
+    }
+    if found && last <= norm.len() {
+        return norm[last..norm.len()].clone()
+    }
+    norm
+}
+
+pub fn path_stem(filename: str) -> str {
+    let base = path_basename(filename)
+    let dot: u64 = 0
+    let found = false
+    for i in 0..base.len() {
+        if base.byte(i) == '.' {
+            dot = i
+            found = true
+        }
+    }
+    if found && dot > 0 {
+        return base[0..dot].clone()
+    }
+    base
+}
+
+priv fn contains_any(haystack_lower: str, needles: [str]) -> bool {
+    for i in 0..needles.len() {
+        if haystack_lower.contains(needles[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn categorize_app(name: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    let dev: [str; 16] = [
+        "code", "zed", "antigravity", "studio", "pycharm", "intellij", "netbeans",
+        "bluej", "dbeaver", "pgadmin", "postman", "burp", "git", "scenebuilder",
+        "packet tracer", "docker",
+    ]
+    if contains_any(n, dev) { return "Developer / IDE" }
+    let browsers: [str; 6] = ["chrome", "firefox", "edge", "brave", "opera", "browser"]
+    if contains_any(n, browsers) { return "Web Browser" }
+    let comms: [str; 7] = ["discord", "telegram", "slack", "teams", "whatsapp", "zoom", "chat"]
+    if contains_any(n, comms) { return "Communication" }
+    let prod: [str; 12] = [
+        "ticktick", "notion", "obsidian", "keep", "onenote", "word", "excel",
+        "powerpoint", "outlook", "access", "publisher", "office",
+    ]
+    if contains_any(n, prod) { return "Productivity & Office" }
+    let media: [str; 8] = ["figma", "affinity", "photoshop", "spotify", "music", "steam", "geforce", "vlc"]
+    if contains_any(n, media) { return "Design & Media" }
+    "Application"
+}
+
+priv fn is_system_excluded_path(rel_lower: str) -> bool {
+    let excl: [str; 14] = [
+        "system32", "syswow64", "windows administrative tools", "administrative tools",
+        "windows system", "windows accessories", "windows powershell", "ease of access",
+        "accessibility", "maintenance", "microsoft office tools", "windows security",
+        "windows security service", "windows defender",
+    ]
+    contains_any(rel_lower, excl)
+}
+
+priv fn is_excluded_name(name_lower: str) -> bool {
+    let excl: [str; 56] = [
+        "uninstall", "unins", "remove", "help", "readme", "documentation", "manual",
+        "release notes", "module docs", "odbc", "language preference", "configuration",
+        "updater", "installer", "setup", "license", "cleanmgr", "dfrgui", "iscsicpl",
+        "msconfig", "msinfo", "taskmgr", "narrator", "osk", "psr", "wfs", "regedit",
+        "command line client", "command prompt", "powershell", "diagnostics", "stack builder",
+        "linguist", "recoverydrive", "character map", "component services", "computer management",
+        "about java", "msys2", "nvm", "private browsing", "legion accessory", "python",
+        "check for updates", "git cmd", "git gui", "media player legacy", "xampp",
+        "odbc data sources", "office language", "system configuration", "system information",
+        "steps recorder", "windows fax and scan", "voiceaccess", "configure java",
+    ]
+    contains_any(name_lower, excl)
+}
+
+pub fn normalize_pwa_name(name: str) -> str {
+    let s = std.text.ascii_lower_str(name.trim())
+    let norm = s.replace("yt music", "youtube music")
+    if norm.starts_with("yt ") {
+        norm = "youtube ${norm[3..norm.len()]}"
+    }
+    if norm.ends_with(" pwa") {
+        norm = norm[0..(norm.len() - 4)].trim().clone()
+    } else if norm.ends_with(" web") {
+        norm = norm[0..(norm.len() - 4)].trim().clone()
+    } else if norm.ends_with(" app") {
+        norm = norm[0..(norm.len() - 4)].trim().clone()
+    }
+    norm
+}
+
+pub fn extract_url_host(url: str) -> str {
+    let s = std.text.ascii_lower_str(url.trim())
+    if s.starts_with("https://") { s = s[8..s.len()].clone() }
+    else if s.starts_with("http://") { s = s[7..s.len()].clone() }
+    if s.starts_with("www.") { s = s[4..s.len()].clone() }
+    let slash = s.find("/") ?? s.len()
+    let host = s[0..slash]
+    let q = host.find("?") ?? host.len()
+    host[0..q].clone()
+}
+
+pub fn extract_pwa_app_id(args: [str]) -> Option<str> {
+    for i in 0..args.len() {
+        let a = args[i].trim()
+        let al = std.text.ascii_lower_str(a)
+        if al.starts_with("--app-id=") {
+            return .Some(a[9..a.len()].trim().clone())
+        }
+        if al == "-taskbar-tab" && i + 1 < args.len() {
+            return .Some(args[i + 1].trim().clone())
+        }
+    }
+    .None
+}
+
+pub fn extract_pwa_url(args: [str]) -> str {
+    for i in 0..args.len() {
+        let a = args[i].trim()
+        let al = std.text.ascii_lower_str(a)
+        if al.starts_with("--app=") {
+            return a[6..a.len()].trim().clone()
+        }
+        if (al == "-new-window" || al == "--new-window") && i + 1 < args.len() {
+            let next = args[i + 1].trim()
+            if next.starts_with("http://") || next.starts_with("https://") {
+                return next.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn browser_for_pwa(target: str, folder_hint: str) -> (str, u64) {
+    let fl = std.text.ascii_lower_str(folder_hint)
+    let tl = std.text.ascii_lower_str(target)
+    if fl.contains("chrome apps") || tl.contains("chrome_proxy.exe") || tl.contains("chrome.exe") {
+        return ("chrome", 1)
+    }
+    if fl.contains("edge apps") || tl.contains("msedge_proxy.exe") || tl.contains("msedge.exe") {
+        return ("edge", 2)
+    }
+    if fl.contains("brave apps") || tl.contains("brave_proxy.exe") || tl.contains("brave.exe") {
+        return ("brave", 3)
+    }
+    if fl.contains("firefox web apps") || tl.contains("firefox.exe") {
+        return ("firefox", 4)
+    }
+    ("other", 5)
+}
+
+priv fn collect_files_recursive(dir: str, ext_lower: str, max_depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if max_depth == 0 { return }
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = std.path.join_in(.Windows, dir, e.name)
+        match e.kind {
+            .Dir => {
+                collect_files_recursive(full, ext_lower, max_depth - 1, mut out)
+            },
+            .File => {
+                if std.text.ascii_lower_str(e.name).ends_with(ext_lower) {
+                    out.push(full)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn scan_installed_pwas(full_scan: bool = false) -> Vec<InstalledPwa> needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let app_data = std.sys.Env.var("APPDATA") ?? ""
+    let user_profile = std.sys.Env.var("USERPROFILE") ?? ""
+    let prog_data = std.sys.Env.var("ProgramData") ?? "C:\\ProgramData"
+    let start_menu = std.path.join_in(.Windows, app_data, "Microsoft\\Windows\\Start Menu\\Programs")
+
+    // Fast path scans only the dedicated browser PWA folders + Desktop (depth 1).
+    let search_specs: Vec<(str, u64)> = [
+        (std.path.join_in(.Windows, start_menu, "Chrome Apps"), 2),
+        (std.path.join_in(.Windows, start_menu, "Edge Apps"), 2),
+        (std.path.join_in(.Windows, start_menu, "Brave Apps"), 2),
+        (std.path.join_in(.Windows, start_menu, "Firefox Web Apps"), 2),
+        (std.path.join_in(.Windows, user_profile, "Desktop"), 1),
+    ]
+    if full_scan {
+        search_specs.push((start_menu, 4))
+        search_specs.push((std.path.join_in(.Windows, prog_data, "Microsoft\\Windows\\Start Menu\\Programs"), 4))
+    }
+
+    let pwas: Vec<InstalledPwa> = []
+    let seen_keys: Vec<str> = []
+    let seen_lnks: Vec<str> = []
+
+    for d_idx in 0..search_specs.len() {
+        let dir = search_specs[d_idx].0.clone()
+        let depth = search_specs[d_idx].1
+        let lnks: Vec<str> = []
+        collect_files_recursive(dir, ".lnk", depth, mut lnks)
+        for i in 0..lnks.len() {
+            let lnk = lnks[i]
+            let lnk_key = std.text.ascii_lower_str(lnk)
+            if seen_lnks.contains(lnk_key) { continue }
+            seen_lnks.push(lnk_key)
+
+            let .Some(info) = idle_engine.win32.resolve_lnk(lnk) else { continue }
+            if info.target.is_empty() || !(std.sys.Fs.exists(info.target) ?? false) { continue }
+            let args = idle_engine.win32.split_win_args(info.args)
+            let .Some(app_id) = extract_pwa_app_id(args.view_of()) else { continue }
+
+            let name = path_stem(lnk).trim().clone()
+            let (browser, priority) = browser_for_pwa(info.target, lnk)
+            let url = extract_pwa_url(args.view_of())
+            let dedup_key = "${browser}|${std.text.ascii_lower_str(app_id)}"
+            if seen_keys.contains(dedup_key) { continue }
+            seen_keys.push(dedup_key)
+
+            pwas.push(InstalledPwa {
+                name: name,
+                browser: browser,
+                target: info.target,
+                args: move args,
+                working_dir: info.working_dir,
+                app_id: app_id,
+                url: url,
+                priority: priority,
+            })
+        }
+    }
+
+    // Cross-fill missing URLs between PWAs sharing the exact normalized name
+    // (e.g. Firefox Web App exposes https://music.youtube.com while Chrome App only stores --app-id)
+    for i in 0..pwas.len() {
+        if pwas[i].url.is_empty() {
+            let norm_i = normalize_pwa_name(pwas[i].name)
+            for j in 0..pwas.len() {
+                if !pwas[j].url.is_empty() && normalize_pwa_name(pwas[j].name) == norm_i {
+                    pwas[i].url = pwas[j].url.clone()
+                    break
+                }
+            }
+        }
+    }
+
+    pwas.sort_by { a, b =>
+        let p = a.priority.cmp(b.priority)
+        if p != .Equal { p } else { a.name.cmp(b.name) }
+    }
+    pwas
+}
+
+priv fn preferred_browser_from_target(target_hint: str) -> str {
+    let tl = std.text.ascii_lower_str(target_hint)
+    if tl.contains("chrome") { return "chrome" }
+    if tl.contains("msedge") || tl.contains("edge") { return "edge" }
+    if tl.contains("brave") { return "brave" }
+    if tl.contains("firefox") { return "firefox" }
+    ""
+}
+
+priv fn host_matches_pwa_name(host: str, pwa_name_norm: str) -> bool {
+    if host.is_empty() || pwa_name_norm.is_empty() { return false }
+    let parts = host.split(".")
+    let meaningful: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() || p == "com" || p == "org" || p == "net" || p == "io"
+            || p == "app" || p == "web" || p == "open" || p == "www" || p == "co" {
+            continue
+        }
+        meaningful.push(p.clone())
+    }
+    if meaningful.is_empty() { return false }
+    for i in 0..meaningful.len() {
+        if !pwa_name_norm.contains(meaningful[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pwa_better(cand: InstalledPwa, best: InstalledPwa, pref_browser: str) -> bool {
+    let cand_pref = !pref_browser.is_empty() && cand.browser == pref_browser
+    let best_pref = !pref_browser.is_empty() && best.browser == pref_browser
+    if cand_pref && !best_pref { return true }
+    if !cand_pref && best_pref { return false }
+    cand.priority < best.priority
+}
+
+/// Finds the best already-installed PWA matching a display name, URL, or target browser hint.
+pub fn match_pwa(
+    pwas: [InstalledPwa],
+    app_name: str,
+    target_url: str,
+    target_hint: str = "",
+) -> Option<InstalledPwa> {
+    if pwas.is_empty() { return .None }
+    let pref_browser = preferred_browser_from_target(target_hint)
+    let name_norm = normalize_pwa_name(app_name)
+    let url_host = extract_url_host(target_url)
+
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = 0
+
+    for i in 0..pwas.len() {
+        let p = pwas[i]
+        let p_norm = normalize_pwa_name(p.name)
+        let p_host = extract_url_host(p.url)
+
+        let score: u64 = 0
+        if !url_host.is_empty() && !p_host.is_empty() && url_host == p_host {
+            score = 100
+        } else if !name_norm.is_empty() && p_norm == name_norm {
+            score = 90
+        } else if !url_host.is_empty() && host_matches_pwa_name(url_host, p_norm) {
+            score = 80
+        } else if !name_norm.is_empty() && name_norm.len() >= 4 && (p_norm.contains(name_norm) || name_norm.contains(p_norm)) {
+            score = 60
+        }
+
+        if score == 0 { continue }
+
+        match best_idx {
+            .None => {
+                best_idx = .Some(i)
+                best_score = score
+            },
+            .Some(bi) => {
+                if score > best_score || (score == best_score && pwa_better(p, pwas[bi], pref_browser)) {
+                    best_idx = .Some(i)
+                    best_score = score
+                }
+            },
+        }
+    }
+
+    match best_idx {
+        .Some(idx) => .Some(pwas[idx].clone()),
+        .None => .None,
+    }
+}
+
+pub fn scan_installed_apps() -> Vec<DiscoveredApp> needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let discovered: Vec<DiscoveredApp> = []
+    let seen_names: Vec<str> = []
+    let seen_targets: Vec<str> = []
+
+    // 1. Scan installed PWAs first so every Chrome/Edge/Brave/Firefox Web App appears individually!
+    let pwas = scan_installed_pwas()
+    for i in 0..pwas.len() {
+        let p = pwas[i]
+        let base_name = p.name.trim().clone()
+        let display_name = if seen_names.contains(std.text.ascii_lower_str(base_name)) {
+            let b_title = if p.browser == "firefox" { "Firefox" }
+                else if p.browser == "edge" { "Edge" }
+                else if p.browser == "brave" { "Brave" }
+                else { "Chrome" }
+            "$base_name ($b_title PWA)"
+        } else {
+            base_name
+        }
+        let nkey = std.text.ascii_lower_str(display_name)
+        seen_names.push(nkey)
+        let cat = categorize_app(display_name)
+        let pwa_cat = if cat == "Application" { "Web App (PWA)" } else { cat }
+        discovered.push(DiscoveredApp {
+            name: display_name,
+            target: p.target.clone(),
+            category: pwa_cat,
+            app_type: .Executable,
+            args: p.args.clone(),
+            working_dir: if p.working_dir.is_empty() { .None } else { .Some(p.working_dir.clone()) },
+            source: "Installed PWA (${p.browser})",
+            is_pwa: true,
+        })
+    }
+
+    // 2. Scan Start Menu shortcuts (.lnk)
+    let prog_data = std.sys.Env.var("ProgramData") ?? "C:\\ProgramData"
+    let app_data = std.sys.Env.var("APPDATA") ?? ""
+    let sm_dirs: [str; 2] = [
+        std.path.join_in(.Windows, prog_data, "Microsoft\\Windows\\Start Menu\\Programs"),
+        std.path.join_in(.Windows, app_data, "Microsoft\\Windows\\Start Menu\\Programs"),
+    ]
+
+    for d_idx in 0..2 {
+        let base_dir = sm_dirs[d_idx]
+        let lnks: Vec<str> = []
+        collect_files_recursive(base_dir, ".lnk", 4, mut lnks)
+        for i in 0..lnks.len() {
+            let lnk = lnks[i]
+            let rel_lower = std.text.ascii_lower_str(lnk)
+            if rel_lower.contains("\\chrome apps\\") || rel_lower.contains("\\edge apps\\")
+                || rel_lower.contains("\\brave apps\\") || rel_lower.contains("\\firefox web apps\\") {
+                continue
+            }
+            if is_system_excluded_path(rel_lower) { continue }
+            let name = path_stem(lnk).trim().clone()
+            let name_lower = std.text.ascii_lower_str(name)
+            if is_excluded_name(name_lower) { continue }
+
+            let .Some(info) = idle_engine.win32.resolve_lnk(lnk) else { continue }
+            if info.target.is_empty() { continue }
+            let t_lower = std.text.ascii_lower_str(info.target)
+            if !t_lower.ends_with(".exe") || !(std.sys.Fs.exists(info.target) ?? false) { continue }
+            if t_lower.contains("\\windows\\system32\\") || t_lower.contains("\\windows\\syswow64\\") { continue }
+
+            let parsed_args = idle_engine.win32.split_win_args(info.args)
+            if extract_pwa_app_id(parsed_args.view_of()) is .Some(_) { continue }
+
+            if seen_targets.contains(t_lower) || seen_names.contains(name_lower) { continue }
+            let is_zed = t_lower.ends_with("\\zed.exe")
+            seen_targets.push(t_lower)
+            seen_names.push(name_lower)
+
+            // BUG FIX: never attach repo cwd or extra args to Zed
+            let final_args = if is_zed { [] } else { move parsed_args }
+            let final_wd: Option<str> = if is_zed || info.working_dir.is_empty() { .None } else { .Some(info.working_dir) }
+
+            discovered.push(DiscoveredApp {
+                name: name,
+                target: info.target,
+                category: categorize_app(name),
+                app_type: .Executable,
+                args: move final_args,
+                working_dir: final_wd,
+                source: "Start Menu",
+                is_pwa: false,
+            })
+        }
+    }
+
+    // 3. Scan %LOCALAPPDATA%\Programs directory
+    let local_app = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let local_programs = std.path.join_in(.Windows, local_app, "Programs")
+    if (std.sys.Fs.exists(local_programs) ?? false) {
+        let entries = std.sys.Fs.list(local_programs) ?? []
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if !(e.kind is .Dir) { continue }
+            let app_name = e.name.clone()
+            let name_lower = std.text.ascii_lower_str(app_name)
+            if is_excluded_name(name_lower) { continue }
+            let dir_path = std.path.join_in(.Windows, local_programs, app_name)
+            let exes: Vec<str> = []
+            collect_files_recursive(dir_path, ".exe", 3, mut exes)
+            let best = ""
+            for j in 0..exes.len() {
+                let exe = exes[j]
+                let bl = std.text.ascii_lower_str(path_basename(exe))
+                let bad: [str; 7] = ["unins", "update", "crash", "helper", "elevate", "installer", "python"]
+                if contains_any(bl, bad) { continue }
+                if best.is_empty() || std.text.ascii_lower_str(path_stem(exe)) == name_lower {
+                    best = exe.clone()
+                }
+            }
+            if !best.is_empty() {
+                let t_lower = std.text.ascii_lower_str(best)
+                if !seen_targets.contains(t_lower) && !seen_names.contains(name_lower) {
+                    let is_zed = t_lower.ends_with("\\zed.exe")
+                    seen_targets.push(t_lower)
+                    seen_names.push(name_lower)
+                    let wd: Option<str> = if is_zed {
+                        .None
+                    } else if (try std.path.parent_in(.Windows, best)).ok() is .Some(p) {
+                        .Some(p)
+                    } else {
+                        .None
+                    }
+                    discovered.push(DiscoveredApp {
+                        name: app_name,
+                        target: best,
+                        category: categorize_app(app_name),
+                        app_type: .Executable,
+                        args: [],
+                        working_dir: wd,
+                        source: "User Programs",
+                        is_pwa: false,
+                    })
+                }
+            }
+        }
+    }
+
+    // 4. Known developer tools fallback
+    let prog_files = std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"
+    let prog_files_x86 = std.sys.Env.var("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+    let app_data_local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let known: [(str, str); 10] = [
+        ("Antigravity", std.path.join_in(.Windows, app_data_local, "Programs\\Antigravity\\Antigravity.exe")),
+        ("Zed", std.path.join_in(.Windows, app_data_local, "Programs\\Zed\\Zed.exe")),
+        ("VS Code", std.path.join_in(.Windows, app_data_local, "Programs\\Microsoft VS Code\\Code.exe")),
+        ("Cursor", std.path.join_in(.Windows, app_data_local, "Programs\\cursor\\Cursor.exe")),
+        ("Firefox", std.path.join_in(.Windows, prog_files, "Mozilla Firefox\\firefox.exe")),
+        ("Google Chrome", std.path.join_in(.Windows, prog_files, "Google\\Chrome\\Application\\chrome.exe")),
+        ("Microsoft Edge", std.path.join_in(.Windows, prog_files_x86, "Microsoft\\Edge\\Application\\msedge.exe")),
+        ("Notion", std.path.join_in(.Windows, app_data_local, "Programs\\Notion\\Notion.exe")),
+        ("Obsidian", std.path.join_in(.Windows, app_data_local, "Obsidian\\Obsidian.exe")),
+        ("Docker Desktop", std.path.join_in(.Windows, prog_files, "Docker\\Docker\\Docker Desktop.exe")),
+    ]
+    for i in 0..10 {
+        let (kname, kpath) = known[i]
+        let t_lower = std.text.ascii_lower_str(kpath)
+        let n_lower = std.text.ascii_lower_str(kname)
+        if (std.sys.Fs.exists(kpath) ?? false) && !seen_targets.contains(t_lower) && !seen_names.contains(n_lower) {
+            let is_zed = t_lower.ends_with("\\zed.exe")
+            seen_targets.push(t_lower)
+            seen_names.push(n_lower)
+            let wd: Option<str> = if is_zed {
+                .None
+            } else if (try std.path.parent_in(.Windows, kpath)).ok() is .Some(p) {
+                .Some(p)
+            } else {
+                .None
+            }
+            discovered.push(DiscoveredApp {
+                name: kname.clone(),
+                target: kpath.clone(),
+                category: categorize_app(kname),
+                app_type: .Executable,
+                args: [],
+                working_dir: wd,
+                source: "Detected App",
+                is_pwa: false,
+            })
+        }
+    }
+
+    discovered.sort_by { a, b =>
+        let c = a.category.cmp(b.category)
+        if c != .Equal { c } else { std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+    }
+    discovered
+}
+
+pub fn find_app_by_name(query: str) -> Option<DiscoveredApp> needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let q_lower = std.text.ascii_lower_str(query.trim())
+    let q_pwa = normalize_pwa_name(query)
+    let all = scan_installed_apps()
+
+    for i in 0..all.len() {
+        let n = std.text.ascii_lower_str(all[i].name)
+        if n == q_lower || normalize_pwa_name(all[i].name) == q_pwa {
+            return .Some(all[i].clone())
+        }
+    }
+    for i in 0..all.len() {
+        if std.text.ascii_lower_str(all[i].name).starts_with(q_lower) {
+            return .Some(all[i].clone())
+        }
+    }
+    for i in 0..all.len() {
+        let n = std.text.ascii_lower_str(all[i].name)
+        if n.contains(q_lower) || (q_pwa.len() >= 3 && normalize_pwa_name(all[i].name).contains(q_pwa)) {
+            return .Some(all[i].clone())
+        }
+    }
+    .None
+}

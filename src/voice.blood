@@ -1,0 +1,104 @@
+namespace idle_engine.voice
+
+pub struct VoiceEngine {
+    pub config: idle_engine.config.VoiceConfig
+    pub sfx_buffer: Vec<f32> = []
+    pub sfx_sample_rate: u32 = 44100
+}
+
+pub fn VoiceEngine.new(move config: idle_engine.config.VoiceConfig) -> VoiceEngine {
+    let sfx: Vec<f32> = if config.play_arc_reactor_sfx {
+        synthesize_arc_reactor_sfx(1.0, 44100)
+    } else {
+        []
+    }
+    VoiceEngine {
+        config: move config,
+        sfx_buffer: move sfx,
+        sfx_sample_rate: 44100,
+    }
+}
+
+pub fn synthesize_arc_reactor_sfx(duration_sec: f64, sample_rate: u32) -> Vec<f32> {
+    let n = (duration_sec * sample_rate.to_f64()).to_u64()
+    if n == 0 { return [] }
+    let sr = sample_rate.to_f64()
+    let out = Vec.with_capacity<f32>(n)
+
+    let phase: f64 = 0.0
+    let log_start = 180.0
+    let ratio = 960.0 / 180.0
+    let max_abs: f64 = 0.0
+
+    let raw = Vec.with_capacity<f64>(n)
+    let fade_in = (sr * 0.04).to_u64()
+    let fade_out = (sr * 0.08).to_u64()
+
+    for i in 0..n {
+        let t = i.to_f64() / sr
+        let frac = if n > 1 { i.to_f64() / (n - 1).to_f64() } else { 0.0 }
+        // Exponential sweep 180 -> 960 Hz using exp(frac * ln(ratio)) ~ pow
+        let freq = log_start * std.f64.exp(frac * ln_approx(ratio))
+        phase += 2.0 * std.f64.PI * freq / sr
+        let s1 = std.f64.sin(phase)
+        let s2 = std.f64.sin(phase * 2.0)
+        let s3 = std.f64.sin(phase * 3.5)
+        let sweep = 0.45 * s1 + 0.20 * s2 + 0.10 * s3
+
+        let chime_t = if t > 0.6 { t - 0.6 } else { 0.0 }
+        let chime = (std.f64.sin(2.0 * std.f64.PI * 920.0 * chime_t)
+            + 0.5 * std.f64.sin(2.0 * std.f64.PI * 1380.0 * chime_t))
+            * std.f64.exp(-chime_t * 7.0)
+
+        let env: f64 = 1.0
+        if fade_in > 0 && i < fade_in {
+            env = i.to_f64() / fade_in.to_f64()
+        } else if fade_out > 0 && i + fade_out >= n {
+            env = (n - 1 - i).to_f64() / fade_out.to_f64()
+        }
+
+        let sample = (sweep + chime) * env
+        let a = if sample < 0.0 { -sample } else { sample }
+        if a > max_abs { max_abs = a }
+        raw.push(sample)
+    }
+
+    let scale = if max_abs > 0.0 { 0.75 / max_abs } else { 1.0 }
+    for i in 0..n {
+        out.push((raw[i] * scale).to_f32())
+    }
+    out
+}
+
+/// Natural log via Newton-Raphson on exp(y) = x (only used once during SFX synth).
+priv fn ln_approx(x: f64) -> f64 {
+    let y: f64 = 1.0
+    for _ in 0..16 {
+        let e = std.f64.exp(y)
+        y = y + (x - e) / e
+    }
+    y
+}
+
+pub fn VoiceEngine.play_sfx(v: VoiceEngine) needs { idle_engine.win32.Win32 } {
+    if v.config.play_arc_reactor_sfx && !v.sfx_buffer.is_empty() {
+        let _ = idle_engine.win32.Win32.audio_play_f32(v.sfx_buffer.view_of(), v.sfx_sample_rate.to_i32())
+    }
+}
+
+pub fn VoiceEngine.speak(v: VoiceEngine, custom_phrase: str = "") needs { idle_engine.win32.Win32 } {
+    if !v.config.enabled { return }
+    let text = if custom_phrase.is_empty() { v.config.phrase } else { custom_phrase }
+    if text.is_empty() { return }
+    let vol_pct = std.num.clamp((v.config.volume * 100.0).to_i32(), 0, 100)
+    idle_engine.win32.Win32.tts_speak_async(text, v.config.speech_rate, vol_pct)
+}
+
+pub fn VoiceEngine.play_activation_sequence(v: VoiceEngine, custom_phrase: str = "") needs { idle_engine.win32.Win32 } {
+    if v.config.play_arc_reactor_sfx {
+        v.play_sfx()
+    }
+    if v.config.enabled {
+        v.speak(custom_phrase)
+    }
+}

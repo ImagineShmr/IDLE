@@ -1,0 +1,417 @@
+namespace idle_engine.detector
+
+pub struct AudioDetector {
+    pub config: idle_engine.config.AudioConfig
+    pub keywords_config: idle_engine.config.VoiceKeywordConfig
+    pub dsp: idle_engine.dsp.AcousticDsp
+    pub status: idle_engine.state.EngineStatus
+    pub keyword_detector: Option<idle_engine.voice_keyword.VoiceKeywordDetector>
+    pub running: bool = false
+    priv stream_handle: u64 = 0
+    priv first_clap_ms: u64 = 0
+    priv last_trigger_ms: u64 = 0
+    priv last_reconnect_ms: u64 = 0
+    priv sample_buf: Vec<f32> = []
+}
+
+pub fn AudioDetector.new(
+    move config: idle_engine.config.AudioConfig,
+    move keywords_config: idle_engine.config.VoiceKeywordConfig,
+) -> AudioDetector {
+    let dsp = idle_engine.dsp.AcousticDsp.new(
+        config.sample_rate,
+        config.low_cutoff_hz,
+        config.high_cutoff_hz,
+    )
+    let status = idle_engine.state.EngineStatus.new(
+        keywords_config.trigger_mode,
+        config.peak_threshold,
+        config.crest_threshold,
+    )
+    let kw_det: Option<idle_engine.voice_keyword.VoiceKeywordDetector> = if keywords_config.enabled {
+        .Some(idle_engine.voice_keyword.VoiceKeywordDetector.new(
+            keywords_config.keywords.clone(),
+            keywords_config.min_confidence,
+            !(keywords_config.trigger_mode is .ClapOnly),
+        ))
+    } else {
+        .None
+    }
+    let chunk_cap = config.chunk_size.to_u64()
+    AudioDetector {
+        config: move config,
+        keywords_config: move keywords_config,
+        dsp: move dsp,
+        status: move status,
+        keyword_detector: move kw_det,
+        sample_buf: Vec.filled<f32>(if chunk_cap > 0 { chunk_cap } else { 1024 }, 0.0),
+    }
+}
+
+priv fn set_state(
+    mut det: AudioDetector,
+    new_state: idle_engine.state.EngineState,
+    reason: str,
+    mut bus: idle_engine.events.EventBus,
+) {
+    let old = det.status.state
+    if old != new_state {
+        det.status.state = new_state
+        bus.publish(.StateChanged { old_state: old, new_state: new_state, reason: reason.clone() })
+    }
+}
+
+pub fn AudioDetector.set_trigger_mode(
+    mut det: AudioDetector,
+    mode: idle_engine.state.TriggerMode,
+) needs { idle_engine.win32.Win32 } {
+    det.status.trigger_mode = mode
+    det.keywords_config.trigger_mode = mode
+    if std.mem.take(mut det.keyword_detector) is .Some(k) {
+        if mode is .ClapOnly {
+            k.enabled = false
+            k.stop()
+        } else {
+            k.enabled = true
+            if det.running {
+                k.start()
+            }
+        }
+        det.keyword_detector = .Some(move k)
+    }
+}
+
+priv fn resolve_input_device(det: AudioDetector) -> Option<(i32, str)> needs { idle_engine.win32.Win32 } {
+    let count = idle_engine.win32.Win32.audio_in_count()
+    if count <= 0 {
+        return .None
+    }
+    if det.config.device_index is .Some(idx) {
+        if idx >= 0 && idx < count {
+            let name = idle_engine.win32.audio_device_name(idx) ?? "Device $idx"
+            return .Some((idx, name))
+        }
+    }
+    let def_idx = idle_engine.win32.Win32.audio_in_default_index()
+    if def_idx >= 0 && def_idx < count {
+        let name = idle_engine.win32.audio_device_name(def_idx) ?? "Default Input"
+        return .Some((def_idx, name))
+    }
+    let name = idle_engine.win32.audio_device_name(0) ?? "Device 0"
+    .Some((0, name))
+}
+
+priv fn open_stream(mut det: AudioDetector) -> bool needs { idle_engine.win32.Win32 } {
+    let .Some((dev_idx, dev_name)) = resolve_input_device(det) else {
+        return false
+    }
+    let chunk = if det.config.chunk_size > 0 { det.config.chunk_size.to_i32() } else { 1024 }
+    let sr = if det.config.sample_rate > 0 { det.config.sample_rate.to_i32() } else { 44100 }
+    let h = idle_engine.win32.Win32.audio_in_open(dev_idx, sr, chunk)
+    let used_sr = sr
+    if h == 0 && sr != 48000 {
+        h = idle_engine.win32.Win32.audio_in_open(dev_idx, 48000, chunk)
+        used_sr = 48000
+    }
+    if h == 0 && sr != 16000 {
+        h = idle_engine.win32.Win32.audio_in_open(dev_idx, 16000, chunk)
+        used_sr = 16000
+    }
+    if h == 0 {
+        det.stream_handle = 0
+        return false
+    }
+    det.stream_handle = h
+    det.dsp.sample_rate = used_sr.to_u32()
+    det.status.input_device_index = .Some(dev_idx)
+    det.status.input_device_name = dev_name
+    true
+}
+
+pub fn AudioDetector.start(
+    mut det: AudioDetector,
+    mut bus: idle_engine.events.EventBus,
+) needs { idle_engine.win32.Win32 } {
+    if det.running { return }
+    det.running = true
+
+    if resolve_input_device(det) is .Some((idx, name)) {
+        det.status.input_device_index = .Some(idx)
+        det.status.input_device_name = name
+        if det.config.auto_calibrate {
+            let _ = det.calibrate_sync(mut bus)
+        }
+    }
+
+    if open_stream(mut det) {
+        if !(det.status.trigger_mode is .ClapOnly) {
+            if std.mem.take(mut det.keyword_detector) is .Some(k) {
+                k.enabled = true
+                k.start()
+                det.keyword_detector = .Some(move k)
+            }
+        }
+        set_state(mut det, .Listening, "Audio stream started", mut bus)
+    } else {
+        det.status.input_device_name = "No Microphone"
+        det.status.input_device_index = .None
+        det.last_reconnect_ms = idle_engine.win32.Win32.now_ms()
+        set_state(mut det, .Paused, "No audio input device available; waiting for microphone", mut bus)
+    }
+}
+
+pub fn AudioDetector.stop(
+    mut det: AudioDetector,
+    mut bus: idle_engine.events.EventBus,
+) needs { idle_engine.win32.Win32 } {
+    det.running = false
+    if std.mem.take(mut det.keyword_detector) is .Some(k) {
+        k.stop()
+        det.keyword_detector = .Some(move k)
+    }
+    if det.stream_handle != 0 {
+        idle_engine.win32.Win32.audio_in_close(det.stream_handle)
+        det.stream_handle = 0
+    }
+    set_state(mut det, .Idle, "Audio stream stopped", mut bus)
+}
+
+pub fn AudioDetector.trigger_cooldown(
+    mut det: AudioDetector,
+    mut bus: idle_engine.events.EventBus,
+) needs { idle_engine.win32.Win32 } {
+    det.last_trigger_ms = idle_engine.win32.Win32.now_ms()
+    set_state(mut det, .Cooldown, "Launch protocol triggered; cooldown active", mut bus)
+}
+
+/// Processes a single transient event against the clap FSM. Public for deterministic unit tests.
+pub fn AudioDetector.handle_transient(
+    mut det: AudioDetector,
+    peak: f64,
+    crest_factor: f64,
+    now_ms: u64,
+    mut bus: idle_engine.events.EventBus,
+) {
+    let min_iv = det.config.min_clap_interval_ms
+    let max_iv = det.config.max_clap_interval_ms
+
+    if det.config.pattern is .SingleClap {
+        det.status.clap_count_session += 1
+        det.status.last_clap_ms = now_ms
+        det.last_trigger_ms = now_ms
+        set_state(mut det, .Launching, "Single clap detected", mut bus)
+        bus.publish(.ClapDetected {
+            clap_index: 1,
+            pattern: "SINGLE_CLAP",
+            peak: peak,
+            crest_factor: crest_factor,
+            timestamp_ms: now_ms,
+        })
+        bus.publish(.LaunchTriggered {
+            trigger_source: "SINGLE_CLAP",
+            timestamp_ms: now_ms,
+        })
+        return
+    }
+
+    if det.status.state is .Listening {
+        det.first_clap_ms = now_ms
+        det.status.clap_count_session += 1
+        det.status.last_clap_ms = now_ms
+        set_state(mut det, .ClapPending, "First clap registered", mut bus)
+        bus.publish(.ClapDetected {
+            clap_index: 1,
+            pattern: "DOUBLE_CLAP",
+            peak: peak,
+            crest_factor: crest_factor,
+            timestamp_ms: now_ms,
+        })
+        return
+    }
+
+    if det.status.state is .ClapPending {
+        let dt = if now_ms >= det.first_clap_ms { now_ms - det.first_clap_ms } else { 0 }
+        if dt < min_iv { return }
+        if dt <= max_iv {
+            det.status.clap_count_session += 1
+            det.status.last_clap_ms = now_ms
+            det.last_trigger_ms = now_ms
+            set_state(mut det, .Launching, "Double clap confirmed (${dt}ms)", mut bus)
+            bus.publish(.ClapDetected {
+                clap_index: 2,
+                pattern: "DOUBLE_CLAP",
+                peak: peak,
+                crest_factor: crest_factor,
+                timestamp_ms: now_ms,
+            })
+            bus.publish(.LaunchTriggered {
+                trigger_source: "DOUBLE_CLAP (${dt}ms)",
+                timestamp_ms: now_ms,
+            })
+        } else {
+            det.first_clap_ms = now_ms
+            det.status.clap_count_session += 1
+            det.status.last_clap_ms = now_ms
+            set_state(mut det, .ClapPending, "Clap interval exceeded; resetting clap 1", mut bus)
+            bus.publish(.ClapDetected {
+                clap_index: 1,
+                pattern: "DOUBLE_CLAP",
+                peak: peak,
+                crest_factor: crest_factor,
+                timestamp_ms: now_ms,
+            })
+        }
+    }
+}
+
+/// Non-blocking poll tick: drains ready audio buffers, runs DSP, checks clap/cooldown timeouts,
+/// polls voice keyword pipe, and handles microphone hot-plug reconnects.
+pub fn AudioDetector.poll(
+    mut det: AudioDetector,
+    mut bus: idle_engine.events.EventBus,
+) needs { idle_engine.win32.Win32 } {
+    if !det.running { return }
+    let now_ms = idle_engine.win32.Win32.now_ms()
+
+    // 1. Poll ready audio frames
+    if det.stream_handle != 0 {
+        loop (chunks: u64 = 0) {
+            if chunks >= 8 { break }
+            let n = idle_engine.win32.Win32.audio_in_read(det.stream_handle, mut det.sample_buf.view_of_mut())
+            if n < 0 {
+                // Device disconnected
+                idle_engine.win32.Win32.audio_in_close(det.stream_handle)
+                det.stream_handle = 0
+                det.status.input_device_name = "No Microphone"
+                det.status.input_device_index = .None
+                det.last_reconnect_ms = now_ms
+                set_state(mut det, .Paused, "Microphone disconnected; waiting for reconnect", mut bus)
+                break
+            }
+            if n == 0 { break }
+            let frames = n.to_u64()
+            let metrics = det.dsp.compute_metrics(
+                det.sample_buf.view_of()[0..frames],
+                det.status.peak_threshold,
+                det.status.crest_threshold,
+                det.config.energy_rise_threshold,
+                now_ms,
+            )
+            bus.publish(.AudioFrame { metrics: metrics, raw_peak: metrics.peak })
+
+            if !(det.status.trigger_mode is .VoiceOnly) {
+                if det.status.state is .Cooldown {
+                    if now_ms >= det.last_trigger_ms && now_ms - det.last_trigger_ms >= det.config.cooldown_ms {
+                        set_state(mut det, .Listening, "Cooldown complete", mut bus)
+                    }
+                } else if (det.status.state is .Listening || det.status.state is .ClapPending) && metrics.is_transient {
+                    det.handle_transient(metrics.peak, metrics.crest_factor, now_ms, mut bus)
+                }
+            }
+            continue(chunks + 1)
+        }
+    }
+
+    // 2. Poll voice keyword detector pipe
+    if !(det.status.trigger_mode is .ClapOnly) {
+        if std.mem.take(mut det.keyword_detector) is .Some(k) {
+            let matches = k.poll()
+            for i in 0..matches.len() {
+                let m = matches[i]
+                det.status.voice_trigger_count += 1
+                det.last_trigger_ms = m.timestamp_ms
+                set_state(mut det, .Launching, "Keyword \"${m.keyword}\" detected", mut bus)
+                bus.publish(.VoiceKeywordDetected {
+                    keyword: m.keyword.clone(),
+                    confidence: m.confidence,
+                    timestamp_ms: m.timestamp_ms,
+                })
+                bus.publish(.LaunchTriggered {
+                    trigger_source: "VOICE_KEYWORD:\"${m.keyword}\"",
+                    timestamp_ms: m.timestamp_ms,
+                })
+            }
+            det.keyword_detector = .Some(move k)
+        }
+    }
+
+    // 3. Timeouts & microphone hot-plug reconnect
+    if det.status.state is .ClapPending {
+        if now_ms >= det.first_clap_ms && now_ms - det.first_clap_ms > det.config.max_clap_interval_ms {
+            set_state(mut det, .Listening, "Second clap timed out; returning to LISTENING", mut bus)
+        }
+    } else if det.status.state is .Cooldown {
+        if now_ms >= det.last_trigger_ms && now_ms - det.last_trigger_ms >= det.config.cooldown_ms {
+            set_state(mut det, .Listening, "Cooldown period ended", mut bus)
+        }
+    } else if det.stream_handle == 0 && now_ms >= det.last_reconnect_ms && now_ms - det.last_reconnect_ms >= 2000 {
+        det.last_reconnect_ms = now_ms
+        if open_stream(mut det) {
+            if !(det.status.trigger_mode is .ClapOnly) {
+                if std.mem.take(mut det.keyword_detector) is .Some(k) {
+                    k.enabled = true
+                    k.start()
+                    det.keyword_detector = .Some(move k)
+                }
+            }
+            set_state(mut det, .Listening, "Microphone connected: ${det.status.input_device_name}", mut bus)
+        }
+    }
+}
+
+pub fn AudioDetector.calibrate_sync(
+    mut det: AudioDetector,
+    mut bus: idle_engine.events.EventBus,
+    duration_sec: f64 = 0.0,
+) -> bool needs { idle_engine.win32.Win32 } {
+    let dur = if duration_sec > 0.0 { duration_sec } else { det.config.calibration_duration_sec }
+    let prev_state = det.status.state
+    let .Some((dev_idx, _)) = resolve_input_device(det) else {
+        return false
+    }
+    set_state(mut det, .Calibrating, "Calibrating room noise...", mut bus)
+
+    let chunk = if det.config.chunk_size > 0 { det.config.chunk_size.to_i32() } else { 1024 }
+    let sr = if det.config.sample_rate > 0 { det.config.sample_rate.to_i32() } else { 44100 }
+    let temp_h = idle_engine.win32.Win32.audio_in_open(dev_idx, sr, chunk)
+    if temp_h == 0 {
+        let restore: idle_engine.state.EngineState = if det.stream_handle != 0 { prev_state } else { .Paused }
+        set_state(mut det, restore, "Calibration aborted: unable to open audio stream", mut bus)
+        return false
+    }
+
+    let collected: Vec<f32> = []
+    let tmp = Vec.filled<f32>(chunk.to_u64(), 0.0)
+    let start_ms = idle_engine.win32.Win32.now_ms()
+    let dur_ms = (dur * 1000.0).to_u64()
+    loop {
+        let now = idle_engine.win32.Win32.now_ms()
+        if now >= start_ms && now - start_ms >= dur_ms { break }
+        let n = idle_engine.win32.Win32.audio_in_read(temp_h, mut tmp.view_of_mut())
+        if n > 0 {
+            let frames = n.to_u64()
+            for i in 0..frames {
+                collected.push(tmp[i])
+            }
+        } else if n < 0 {
+            break
+        } else {
+            idle_engine.win32.Win32.sleep_ms(10)
+        }
+    }
+    idle_engine.win32.Win32.audio_in_close(temp_h)
+
+    if !collected.is_empty() {
+        let (p_th, c_th, _) = det.dsp.calibrate(collected.view_of())
+        det.status.baseline_noise_rms = det.dsp.baseline_noise_rms
+        det.status.peak_threshold = p_th
+        det.status.crest_threshold = c_th
+        det.config.peak_threshold = p_th
+        det.config.crest_threshold = c_th
+    }
+
+    let next_state: idle_engine.state.EngineState = if det.stream_handle != 0 { .Listening } else { prev_state }
+    let final_state: idle_engine.state.EngineState = if next_state is .Calibrating { .Listening } else { next_state }
+    set_state(mut det, final_state, "Calibration completed", mut bus)
+    true
+}
