@@ -19,11 +19,23 @@ pub fn parse_hotkey(raw: str) -> Option<HotkeySpec> {
     if trimmed.is_empty() { return .None }
     let full_low = std.text.ascii_lower_str(trimmed)
     match full_low {
-        "right-option" | "right-option-auto" | "right-option-tap" | "right-alt" | "ralt" => {
+        "right-option" | "right-option-auto" | "right-option-tap" | "right-alt" | "right alt" | "ralt" => {
             return .Some(HotkeySpec { mods: 0, vk: 0xA5 }) // VK_RMENU
         },
-        "left-option" | "left-alt" | "lalt" | "option-auto" | "option-tap" | "option" | "alt" => {
+        "left-option" | "left-alt" | "left alt" | "lalt" | "option-auto" | "option-tap" | "option" | "alt" => {
             return .Some(HotkeySpec { mods: 0, vk: 0xA4 }) // VK_LMENU
+        },
+        "right-ctrl" | "right ctrl" | "rctrl" => {
+            return .Some(HotkeySpec { mods: 0, vk: 0xA3 }) // VK_RCONTROL
+        },
+        "left-ctrl" | "left ctrl" | "lctrl" => {
+            return .Some(HotkeySpec { mods: 0, vk: 0xA2 }) // VK_LCONTROL
+        },
+        "right-shift" | "right shift" | "rshift" => {
+            return .Some(HotkeySpec { mods: 0, vk: 0xA1 }) // VK_RSHIFT
+        },
+        "left-shift" | "left shift" | "lshift" => {
+            return .Some(HotkeySpec { mods: 0, vk: 0xA0 }) // VK_LSHIFT
         },
         _ => (),
     }
@@ -75,6 +87,57 @@ pub fn parse_hotkey(raw: str) -> Option<HotkeySpec> {
 
     if vk == 0 { return .None }
     .Some(HotkeySpec { mods: mods, vk: vk })
+}
+
+pub fn hotkey_from_vk(mods: u32, vk: u32) -> Option<str> {
+    if mods == 0 {
+        match vk {
+            0xA5 => return .Some("right-option-auto"),
+            0xA4 => return .Some("left-option"),
+            0xA3 => return .Some("right-ctrl"),
+            0xA2 => return .Some("left-ctrl"),
+            0xA1 => return .Some("right-shift"),
+            0xA0 => return .Some("left-shift"),
+            _ => (),
+        }
+    }
+    let key_name = if vk == 0x20 { "Space" }
+        else if vk == 0x0D { "Enter" }
+        else if vk == 0x09 { "Tab" }
+        else if vk == 0x14 { "CapsLock" }
+        else if vk >= 0x70 && vk <= 0x7B { "F${vk - 0x70 + 1}" }
+        else if vk >= 0x41 && vk <= 0x5A {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(vk.to_u8())
+            b.to_str() ?? ""
+        } else if vk >= 0x30 && vk <= 0x39 {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(vk.to_u8())
+            b.to_str() ?? ""
+        } else {
+            ""
+        }
+    if key_name.is_empty() { return .None }
+    let parts: Vec<str> = []
+    if (mods & MOD_CTRL) != 0 { parts.push("Ctrl") }
+    if (mods & MOD_ALT) != 0 { parts.push("Alt") }
+    if (mods & MOD_SHIFT) != 0 { parts.push("Shift") }
+    if (mods & MOD_WIN) != 0 { parts.push("Win") }
+    parts.push(key_name)
+    .Some(std.text.join(parts, "+"))
+}
+
+pub fn hotkey_display(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "right-option" | "right-option-auto" | "right-option-tap" | "right-alt" | "ralt" => "Right Alt",
+        "left-option" | "left-alt" | "lalt" | "option-auto" | "option-tap" | "option" | "alt" => "Left Alt",
+        "right-ctrl" | "rctrl" => "Right Ctrl",
+        "left-ctrl" | "lctrl" => "Left Ctrl",
+        "right-shift" | "rshift" => "Right Shift",
+        "left-shift" | "lshift" => "Left Shift",
+        _ => raw.trim().clone(),
+    }
 }
 
 pub fn normalize_phrase(s: str) -> str {

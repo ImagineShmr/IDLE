@@ -526,6 +526,120 @@ int32_t idle_ui_reduce_motion(void) {
     return (words[0] & BLOOD_WIN_APPEARANCE_REDUCE_MOTION) != 0u ? 1 : 0;
 }
 
+float idle_ui_client_width(uint64_t ui_host) {
+    HWND hwnd = (HWND)blood_win_hwnd_for_host(ui_host);
+    if (!hwnd) return 0.0f;
+    RECT rc;
+    if (!GetClientRect(hwnd, &rc)) return 0.0f;
+    UINT dpi = 96;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
+        GetDpiForWindowFn fn = (GetDpiForWindowFn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        if (fn) {
+            UINT d = fn(hwnd);
+            if (d >= 48) dpi = d;
+        }
+    }
+    return (float)(rc.right - rc.left) * 96.0f / (float)dpi;
+}
+
+// Modifier-aware key capture for Settings -> Hex hotkey (supports Left/Right Alt/Ctrl/Shift + combos).
+static int g_hk_active = 0;
+static int g_hk_saw_key = 0;
+static uint32_t g_hk_pending_mod_vk = 0;
+static uint8_t g_hk_init_down[256];
+
+static int hk_is_mod_vk(uint32_t vk) {
+    return vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_LMENU || vk == VK_RMENU ||
+           vk == VK_LSHIFT || vk == VK_RSHIFT ||
+           vk == VK_LWIN || vk == VK_RWIN ||
+           vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT;
+}
+
+void idle_ui_begin_hotkey_capture(void) {
+    g_hk_active = 1;
+    g_hk_saw_key = 0;
+    g_hk_pending_mod_vk = 0;
+    for (int vk = 0; vk < 256; vk++) {
+        g_hk_init_down[vk] = (GetAsyncKeyState(vk) & 0x8000) ? 1 : 0;
+    }
+}
+
+void idle_ui_cancel_hotkey_capture(void) {
+    g_hk_active = 0;
+    g_hk_saw_key = 0;
+    g_hk_pending_mod_vk = 0;
+}
+
+// Returns 0=still capturing, 1=captured (*out_mods, *out_vk), 2=cancelled (Escape).
+int32_t idle_ui_poll_hotkey_capture(int32_t *out_mods, int32_t *out_vk) {
+    if (out_mods) *out_mods = 0;
+    if (out_vk) *out_vk = 0;
+    if (!g_hk_active) return 0;
+
+    // Wait until keys initially held down (if any) are released before ignoring resets.
+    for (int vk = 0; vk < 256; vk++) {
+        if (g_hk_init_down[vk] && !(GetAsyncKeyState(vk) & 0x8000)) {
+            g_hk_init_down[vk] = 0;
+        }
+    }
+
+    int esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    if (esc_down && !g_hk_init_down[VK_ESCAPE]) {
+        idle_ui_cancel_hotkey_capture();
+        return 2;
+    }
+
+    const uint32_t mod_vks[6] = { VK_LMENU, VK_RMENU, VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT };
+    int any_mod_down = 0;
+    for (int i = 0; i < 6; i++) {
+        uint32_t mv = mod_vks[i];
+        int down = (GetAsyncKeyState((int)mv) & 0x8000) != 0;
+        if (down && !g_hk_init_down[mv]) {
+            any_mod_down = 1;
+            g_hk_saw_key = 1;
+            g_hk_pending_mod_vk = mv;
+        }
+    }
+
+    uint32_t mods = 0;
+    if ((GetAsyncKeyState(VK_LCONTROL) & 0x8000) || (GetAsyncKeyState(VK_RCONTROL) & 0x8000)) mods |= 1u;
+    if ((GetAsyncKeyState(VK_LMENU) & 0x8000) || (GetAsyncKeyState(VK_RMENU) & 0x8000)) mods |= 2u;
+    if ((GetAsyncKeyState(VK_LSHIFT) & 0x8000) || (GetAsyncKeyState(VK_RSHIFT) & 0x8000)) mods |= 4u;
+    if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= 8u;
+
+    for (uint32_t vk = 0x08u; vk <= 0xFEu; vk++) {
+        if (vk == VK_ESCAPE || hk_is_mod_vk(vk)) continue;
+        // Skip mouse button virtual keys (0x01..0x06 already below 0x08) and lock toggles if unused.
+        int down = (GetAsyncKeyState((int)vk) & 0x8000) != 0;
+        if (down && !g_hk_init_down[vk]) {
+            int ok = (vk >= 0x70u && vk <= 0x7Bu) ||
+                     (vk >= 'A' && vk <= 'Z') ||
+                     (vk >= '0' && vk <= '9') ||
+                     vk == VK_SPACE || vk == VK_RETURN || vk == VK_TAB || vk == VK_CAPITAL;
+            if (ok) {
+                idle_ui_cancel_hotkey_capture();
+                if (out_mods) *out_mods = (int32_t)mods;
+                if (out_vk) *out_vk = (int32_t)vk;
+                return 1;
+            }
+        }
+    }
+
+    // Modifier-only shortcut commits when released (matches Blood Hex behavior).
+    if (g_hk_saw_key && g_hk_pending_mod_vk != 0 && !any_mod_down) {
+        uint32_t mv = g_hk_pending_mod_vk;
+        idle_ui_cancel_hotkey_capture();
+        if (out_mods) *out_mods = 0;
+        if (out_vk) *out_vk = (int32_t)mv;
+        return 1;
+    }
+
+    return 0;
+}
+
 // Writes a multi-size RGBA BMP-in-ICO file (16, 32, 48, 256) for Start Menu / desktop shortcuts.
 int32_t idle_ui_write_ico(const uint8_t *path, size_t path_len) {
     wchar_t *wpath = utf8_to_wide_dup(path, path_len);

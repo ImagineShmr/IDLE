@@ -67,6 +67,8 @@ priv enum GuiAction {
     SetAutostart { enabled: bool }
     ReinstallCli
     TriggerDictate
+    BeginHotkeyRecord
+    CancelHotkeyRecord
     OpenMain
     CloseTray
     Quit
@@ -107,6 +109,7 @@ priv enum GuiMsg {
     WakePhraseChanged { text: str }
     SetDictEngine { engine: str }
     HotkeyChanged { text: str }
+    ToggleHotkeyRecord
     OpenHexUrl
     ToggleDeviceMenu
     PickDevice { dev: Option<i32> }
@@ -151,7 +154,9 @@ priv struct GuiState {
     dict_wake_phrase: str = "listen up"
     dict_engine: str = "HEX"
     dict_hotkey: str = "Ctrl+Alt+Space"
+    recording_hotkey: bool = false
     hex_installed: bool = false
+    main_vw: f32 = idle_engine.gui_theme.MAIN_W
 
     device_index: Option<i32> = .None
     devices: Vec<DeviceItem> = []
@@ -287,6 +292,10 @@ priv fn apply_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
             s.tab = tab
             s.open_rule_id = ""
             s.device_menu_open = false
+            if s.recording_hotkey {
+                s.recording_hotkey = false
+                s.actions.push(.CancelHotkeyRecord)
+            }
             s.dirty_model = true
         },
         .TogglePause => s.actions.push(.TogglePause),
@@ -358,6 +367,10 @@ priv fn apply_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
         .ClosePopovers => {
             s.open_rule_id = ""
             s.device_menu_open = false
+            if s.recording_hotkey {
+                s.recording_hotkey = false
+                s.actions.push(.CancelHotkeyRecord)
+            }
             s.dirty_model = true
         },
         .ScanApps => s.actions.push(.ScanApps),
@@ -474,6 +487,16 @@ priv fn apply_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
         .HotkeyChanged { text } => {
             s.dict_hotkey = move text
             s.actions.push(.SetDictation)
+        },
+        .ToggleHotkeyRecord => {
+            if s.recording_hotkey {
+                s.recording_hotkey = false
+                s.actions.push(.CancelHotkeyRecord)
+            } else {
+                s.recording_hotkey = true
+                s.actions.push(.BeginHotkeyRecord)
+            }
+            s.dirty_model = true
         },
         .OpenHexUrl => s.actions.push(.OpenHexUrl),
         .ToggleDeviceMenu => {
@@ -1098,7 +1121,7 @@ priv fn draw_apps(s: GuiState, mut v: ui.View<GuiMsg>) {
                     font: idle_engine.gui_theme.font_small()
                     pad: ui.Insets.zero()
                 })
-                v.field("search_in", "Search", s.search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: inp_st }, |move next| GuiMsg.SearchChanged { text: move next })
+                v.field("search_in", "Search", s.search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 16.0 }, style: inp_st }, |move next| GuiMsg.SearchChanged { text: move next })
                 if !s.search_query.is_empty() {
                     let clr_st = v.style(ui.Style {
                         bg: .Some(ui.Color.clear())
@@ -1321,18 +1344,27 @@ priv fn draw_apps(s: GuiState, mut v: ui.View<GuiMsg>) {
                 transition: .Curve(motion.SWIFT.enter)
             })
             let field_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                border_w: 0.0
+                color: .Some(p.ink)
+                font: idle_engine.gui_theme.font_small()
+                pad: ui.Insets.zero()
+            })
+            let field_box_st = v.style(ui.Style {
                 bg: .Some(p.bg)
                 border_w: 1.0
                 border: .Some(p.border_strong)
-                pressed_border: .Some(p.ink)
+                hover_border: .Some(p.ink)
                 radius: idle_engine.gui_theme.R_CONTROL
-                pad: ui.Insets.xy(10.0, 5.0)
-                color: .Some(p.ink)
-                font: idle_engine.gui_theme.font_small()
+                pad: ui.Insets.xy(10.0, 0.0)
             })
             v.row("add_panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: panel_st }) { mut v =>
-                v.field("aname", "App name", s.add_name, ui.FieldSpec { w: .Fixed { pt: 168.0 }, h: .Fixed { pt: 30.0 }, style: field_st }, |move next| GuiMsg.AddNameChanged { text: move next })
-                v.field("atarget", "Executable path or https://...", s.add_target, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }, |move next| GuiMsg.AddTargetChanged { text: move next })
+                v.row("aname_b", ui.Box { w: .Fixed { pt: 168.0 }, h: .Fixed { pt: 30.0 }, align: .Center, style: field_box_st }) { mut v =>
+                    v.field("aname", "App name", s.add_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 16.0 }, style: field_st }, |move next| GuiMsg.AddNameChanged { text: move next })
+                }
+                v.row("atarget_b", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, style: field_box_st }) { mut v =>
+                    v.field("atarget", "Executable path or https://...", s.add_target, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 16.0 }, style: field_st }, |move next| GuiMsg.AddTargetChanged { text: move next })
+                }
                 btn_sm_primary(mut v, "add_ok", "Add", GuiMsg.CommitAddApp)
                 btn_sm_secondary(mut v, "add_cx", "Cancel", GuiMsg.CancelAddForm)
             }
@@ -1397,15 +1429,19 @@ priv fn settings_row(mut v: ui.View<GuiMsg>, key: str, label: str, divider: bool
 priv fn draw_settings(s: GuiState, mut v: ui.View<GuiMsg>) {
     let p = idle_engine.gui_theme.Palette.zinc_light()
     let mono_field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        border_w: 0.0
+        color: .Some(p.ink)
+        font: idle_engine.gui_theme.font_mono()
+        pad: ui.Insets.zero()
+    })
+    let mono_box_st = v.style(ui.Style {
         bg: .Some(p.sidebar)
         border_w: 1.0
         border: .Some(ui.Color.clear())
         hover_border: .Some(p.border)
-        pressed_border: .Some(p.ink)
         radius: 5.0
-        pad: ui.Insets.xy(8.0, 4.0)
-        color: .Some(p.ink)
-        font: idle_engine.gui_theme.font_mono()
+        pad: ui.Insets.xy(8.0, 0.0)
     })
 
     v.col("settings", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
@@ -1454,7 +1490,9 @@ priv fn draw_settings(s: GuiState, mut v: ui.View<GuiMsg>) {
                         }
                     }
                     if s.adding_keyword {
-                        v.field("kw_in", "keyword", s.keyword_draft, ui.FieldSpec { w: .Fixed { pt: 108.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.KeywordDraftChanged { text: move next })
+                        v.row("kw_b", ui.Box { w: .Fixed { pt: 108.0 }, h: .Fixed { pt: 26.0 }, align: .Center, style: mono_box_st }) { mut v =>
+                            v.field("kw_in", "keyword", s.keyword_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 16.0 }, style: mono_field_st }, |move next| GuiMsg.KeywordDraftChanged { text: move next })
+                        }
                         btn_sm_primary(mut v, "kw_ok", "Add", GuiMsg.CommitKeyword)
                         btn_sm_secondary(mut v, "kw_cx", "Cancel", GuiMsg.CancelAddKeyword)
                     } else {
@@ -1478,7 +1516,9 @@ priv fn draw_settings(s: GuiState, mut v: ui.View<GuiMsg>) {
                 zinc_switch(mut v, "d_sw", s.dict_enabled, GuiMsg.ToggleDictation)
             }
             settings_row(mut v, "d_wake", "Wake phrase", true) { mut v =>
-                v.field("d_wk", "listen up", s.dict_wake_phrase, ui.FieldSpec { w: .Fixed { pt: 148.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.WakePhraseChanged { text: move next })
+                v.row("d_wk_b", ui.Box { w: .Fixed { pt: 148.0 }, h: .Fixed { pt: 26.0 }, align: .Center, style: mono_box_st }) { mut v =>
+                    v.field("d_wk", "listen up", s.dict_wake_phrase, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 16.0 }, style: mono_field_st }, |move next| GuiMsg.WakePhraseChanged { text: move next })
+                }
             }
             settings_row(mut v, "d_eng", "Engine", true) { mut v =>
                 let sel: u64 = if s.dict_engine == "BUILTIN" { 1 } else { 0 }
@@ -1507,7 +1547,22 @@ priv fn draw_settings(s: GuiState, mut v: ui.View<GuiMsg>) {
                             pad: ui.Insets.xy(6.0, 3.0)
                         }), GuiMsg.OpenHexUrl)
                     }
-                    v.field("hk_in", "Ctrl+Alt+Space", s.dict_hotkey, ui.FieldSpec { w: .Fixed { pt: 148.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.HotkeyChanged { text: move next })
+                    let hk_label = if s.recording_hotkey { "Press key..." } else { idle_engine.dictation.hotkey_display(s.dict_hotkey) }
+                    let hk_st = v.style(ui.Style {
+                        bg: .Some(if s.recording_hotkey { p.warning_soft } else { p.surface })
+                        hover_bg: .Some(if s.recording_hotkey { p.warning_soft } else { p.sidebar })
+                        border_w: 1.0
+                        border: .Some(if s.recording_hotkey { p.ink } else { p.border_strong })
+                        hover_border: .Some(p.ink)
+                        radius: idle_engine.gui_theme.R_CONTROL
+                        pad: ui.Insets.xy(12.0, 0.0)
+                        transition: .Curve(motion.SWIFT.enter)
+                    })
+                    let hk_t = v.style(ui.Style {
+                        color: .Some(if s.recording_hotkey { p.ink } else { p.ink })
+                        font: idle_engine.gui_theme.font_mono()
+                    })
+                    pill_btn(mut v, "hk_cap", hk_label, .Fixed { pt: 148.0 }, 28.0, hk_st, hk_t, GuiMsg.ToggleHotkeyRecord)
                 }
             }
         }
@@ -1608,7 +1663,9 @@ priv fn draw_settings(s: GuiState, mut v: ui.View<GuiMsg>) {
             }
             settings_row(mut v, "a_cd", "Cooldown", true) { mut v =>
                 v.row("cd_g", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    v.field("cd_in", "2500", s.cooldown_draft, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.CooldownDraftChanged { text: move next })
+                    v.row("cd_b", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 26.0 }, align: .Center, style: mono_box_st }) { mut v =>
+                        v.field("cd_in", "2500", s.cooldown_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 16.0 }, style: mono_field_st }, |move next| GuiMsg.CooldownDraftChanged { text: move next })
+                    }
                     v.text("ms", "ms", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
                 }
             }
@@ -1643,10 +1700,23 @@ priv fn draw_main(s: GuiState, mut v: ui.View<GuiMsg>) {
             // Reserved 36 pt band for native Windows 11 unified titlebar & 46x32 caption buttons
             v.spacer("title_band", .Fill, .Fixed { pt: idle_engine.gui_theme.TITLEBAR_H })
             v.scroll("scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: idle_engine.gui_theme.PAGE_PAD_X, top: 8.0, right: idle_engine.gui_theme.PAGE_PAD_X, bottom: idle_engine.gui_theme.PAGE_PAD_BOTTOM } }) { mut v =>
-                match s.tab {
-                    .Monitor => draw_monitor(s, mut v),
-                    .Apps => draw_apps(s, mut v),
-                    .Settings => draw_settings(s, mut v),
+                let sb_w = if s.sidebar_collapsed { idle_engine.gui_theme.SIDEBAR_COLLAPSED_W } else { idle_engine.gui_theme.SIDEBAR_W }
+                let avail_w = s.main_vw - sb_w - 1.0 - (idle_engine.gui_theme.PAGE_PAD_X * 2.0)
+                let col_w = if avail_w > idle_engine.gui_theme.MAX_CONTENT_W {
+                    idle_engine.gui_theme.MAX_CONTENT_W
+                } else if avail_w < 420.0 {
+                    420.0
+                } else {
+                    avail_w
+                }
+                v.row("center_wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                    v.col("content_col", ui.Box { w: .Fixed { pt: col_w }, h: .Hug }) { mut v =>
+                        match s.tab {
+                            .Monitor => draw_monitor(s, mut v),
+                            .Apps => draw_apps(s, mut v),
+                            .Settings => draw_settings(s, mut v),
+                        }
+                    }
                 }
             }
         }
@@ -2079,6 +2149,8 @@ priv fn process_actions(mut app: GuiApp, mut want_open_main: bool) needs { std.s
                 add_event(mut app, if ok { "CLI installed" } else { "CLI install failed" }, if ok { 2 } else { 4 })
             },
             .TriggerDictate => trigger_dictation(mut app, "manual"),
+            .BeginHotkeyRecord => idle_engine.win32.Win32.ui_begin_hotkey_capture(),
+            .CancelHotkeyRecord => idle_engine.win32.Win32.ui_cancel_hotkey_capture(),
             .OpenMain => {
                 app.close_tray_req = true
                 want_open_main = true
@@ -2136,6 +2208,25 @@ priv fn drain_engine_events(mut app: GuiApp) needs { std.sys.Env, std.sys.Fs, st
             .LaunchProgress { app_name: _, status: _, index: _, total: _, error: _ } => (),
         }
     }
+}
+
+priv fn sync_pointer_cursor(mut sh: ui.Window, sc: ui.Scene<GuiMsg>) needs { ui.WindowHost } {
+    let hid = sc.hovered()
+    let cursor = if hid == ui.NO_KEY {
+        ui.PointerCursor.Default
+    } else if sc.field_route(hid) is .Some(_) {
+        ui.PointerCursor.Text
+    } else {
+        let is_field = for i in 0..sc.slab.v.decl.id.len() {
+            if sc.slab.v.decl.id[i] == hid && ui.engine.field_flags(sc.slab.v.decl, i).1 {
+                break true
+            }
+        } else {
+            false
+        }
+        if is_field { ui.PointerCursor.Text } else { ui.PointerCursor.Pointer }
+    }
+    let _ = sh.set_cursor(cursor)
 }
 
 priv fn apply_main_titlebar(sh: ui.Window, collapsed: bool) needs { idle_engine.win32.Win32 } {
@@ -2258,6 +2349,22 @@ pub fn GuiApp.run(mut app: GuiApp, start_hidden: bool = false) needs { std.sys.E
             if !app.paused_by_user && app.dictating_until_ms == 0 {
                 app.detector.poll(mut app.bus)
             }
+            if app.state.recording_hotkey {
+                let hk_mods: i32 = 0
+                let hk_vk: i32 = 0
+                let rc = idle_engine.win32.Win32.ui_poll_hotkey_capture(mut hk_mods, mut hk_vk)
+                if rc == 1 {
+                    app.state.recording_hotkey = false
+                    if idle_engine.dictation.hotkey_from_vk(hk_mods.to_u32(), hk_vk.to_u32()) is .Some(hk_str) {
+                        app.state.dict_hotkey = hk_str
+                        app.state.actions.push(.SetDictation)
+                    }
+                    app.state.dirty_model = true
+                } else if rc == 2 {
+                    app.state.recording_hotkey = false
+                    app.state.dirty_model = true
+                }
+            }
             drain_engine_events(mut app)
             process_actions(mut app, mut want_open_main)
             if !app.running { break }
@@ -2289,6 +2396,11 @@ pub fn GuiApp.run(mut app: GuiApp, start_hidden: bool = false) needs { std.sys.E
                     apply_main_titlebar(sh, app.state.sidebar_collapsed)
                     last_collapsed_chrome = app.state.sidebar_collapsed
                 }
+                let live_vw = idle_engine.win32.Win32.ui_client_width(sh.host_handle())
+                if live_vw > 100.0 && std.f32.abs(live_vw - app.state.main_vw) > 0.5 {
+                    app.state.main_vw = live_vw
+                    app.state.dirty_model = true
+                }
                 let alive = sh.poll_inputs_with(
                     0u64,
                     mut ev_buf.view_of_mut(),
@@ -2301,6 +2413,7 @@ pub fn GuiApp.run(mut app: GuiApp, start_hidden: bool = false) needs { std.sys.E
                 if !alive || sc.quit {
                     sh.close()
                 } else {
+                    sync_pointer_cursor(mut sh, sc)
                     if app.state.dirty_model {
                         sc.invalidate()
                         app.state.dirty_model = false
@@ -2336,6 +2449,7 @@ pub fn GuiApp.run(mut app: GuiApp, start_hidden: bool = false) needs { std.sys.E
                     tsh.close()
                     app.close_tray_req = false
                 } else {
+                    sync_pointer_cursor(mut tsh, tsc)
                     if app.state.dirty_model {
                         tsc.invalidate()
                         app.state.dirty_model = false

@@ -81,6 +81,10 @@ pub extern service Win32 {
     fn ui_apply_main_chrome(ui_host: u64, titlebar_h: f32, ex_x: f32, ex_y: f32, ex_w: f32, ex_h: f32) -> i32 = "idle_ui_apply_main_chrome"
     fn ui_apply_tray_chrome(ui_host: u64, logical_w: i32, logical_h: i32) -> i32 = "idle_ui_apply_tray_chrome"
     fn ui_reduce_motion() -> i32 = "idle_ui_reduce_motion"
+    fn ui_client_width(ui_host: u64) -> f32 = "idle_ui_client_width"
+    fn ui_begin_hotkey_capture() = "idle_ui_begin_hotkey_capture"
+    fn ui_cancel_hotkey_capture() = "idle_ui_cancel_hotkey_capture"
+    fn ui_poll_hotkey_capture(mut out_mods: i32, mut out_vk: i32) -> i32 = "idle_ui_poll_hotkey_capture"
     fn ui_write_ico(path: [u8]) -> i32 = "idle_ui_write_ico"
     fn ui_create_lnk(
         lnk_path: [u8],

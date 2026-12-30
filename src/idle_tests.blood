@@ -298,6 +298,9 @@ test "dictation hotkey parsing and wake phrase matching" {
     assert ralt is .Some(s3) && s3.mods == 0 && s3.vk == 0xA5
     let lalt = idle_engine.dictation.parse_hotkey("left-alt")
     assert lalt is .Some(s4) && s4.mods == 0 && s4.vk == 0xA4
+    assert idle_engine.dictation.hotkey_from_vk(0, 0xA5) is .Some(k1) && k1 == "right-option-auto"
+    assert idle_engine.dictation.hotkey_from_vk(3, 0x20) is .Some(k2) && k2 == "Ctrl+Alt+Space"
+    assert idle_engine.dictation.hotkey_display("right-option-auto") == "Right Alt"
 }
 
 test "live windows discovers installed YouTube Music PWA and resolves idle root" {

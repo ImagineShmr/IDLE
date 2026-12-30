@@ -270,17 +270,11 @@ pub fn LaunchExecutor.is_app_running(mut exec: LaunchExecutor, app: idle_engine.
         if exec.is_pwa_running(pwa_url, app.name, pwa_id) {
             return true
         }
-        let browser_proc = if target_lower.contains("chrome") { "chrome.exe" }
-            else if target_lower.contains("msedge") { "msedge.exe" }
-            else if target_lower.contains("brave") { "brave.exe" }
-            else if target_lower.contains("firefox") { "firefox.exe" }
-            else { "" }
-        if !browser_proc.is_empty() && !is_process_running(browser_proc) {
+        if exec.is_launched_in_session(app.name) {
             exec.unmark_launched(app.name)
             exec.save_session()
-            return false
         }
-        return exec.is_launched_in_session(app.name)
+        return false
     }
 
     // 3. Regular browser window detection
