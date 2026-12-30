@@ -156,6 +156,7 @@ priv struct GuiState {
     dict_hotkey: str = "Ctrl+Alt+Space"
     recording_hotkey: bool = false
     hex_installed: bool = false
+    has_brand_font: bool = false
     main_vw: f32 = idle_engine.gui_theme.MAIN_W
 
     device_index: Option<i32> = .None
@@ -884,7 +885,7 @@ priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
         // Top band aligned with Windows 11 unified 36 pt titlebar
         v.row("sb_head", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.TITLEBAR_H - 6.0 }, align: .Center, justify: if narrow { .Center } else { .SpaceBetween }, pad: ui.Insets.xy(if narrow { 0.0 } else { 8.0 }, 0.0) }) { mut v =>
             if !narrow {
-                v.text("brand", "Idle", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_brand() }))
+                v.text("brand", "I.D.L.E", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_brand(s.has_brand_font) }))
             }
             let toggle_st = v.style(ui.Style {
                 bg: .Some(ui.Color.clear())
@@ -1731,7 +1732,7 @@ priv fn draw_tray(s: GuiState, mut v: ui.View<GuiMsg>) {
 
         // Header
         v.row("t_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("tb", "Idle", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_section() }))
+            v.text("tb", "I.D.L.E", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_brand(s.has_brand_font) }))
             status_pill(mut v, "ts", s.status_label, s.status_tone)
         }
         v.rect("d1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
@@ -2229,6 +2230,23 @@ priv fn sync_pointer_cursor(mut sh: ui.Window, sc: ui.Scene<GuiMsg>) needs { ui.
     let _ = sh.set_cursor(cursor)
 }
 
+priv fn register_brand_font(mut sh: ui.Window) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32, ui.WindowHost } {
+    if idle_engine.win32.self_exe_path() is .Some(exe) {
+        if (try std.path.parent_in(.Windows, exe)).ok() is .Some(dir) {
+            let p1 = std.path.join_in(.Windows, dir, "fonts\\GeistMono-SemiBold.ttf")
+            if (std.sys.Fs.exists(p1) ?? false) && sh.font(ui.FACE_USER, p1, 2u8) {
+                return true
+            }
+        }
+    }
+    let root = idle_engine.config.get_idle_root()
+    let p2 = std.path.join_in(.Windows, root, "assets\\fonts\\GeistMono-SemiBold.ttf")
+    if (std.sys.Fs.exists(p2) ?? false) && sh.font(ui.FACE_USER, p2, 2u8) {
+        return true
+    }
+    sh.font(ui.FACE_USER, "Geist Mono", 2u8)
+}
+
 priv fn apply_main_titlebar(sh: ui.Window, collapsed: bool) needs { idle_engine.win32.Win32 } {
     // Keep the sidebar toggle button clickable (HTCLIENT) across the full 36 pt drag band.
     let bx: f32 = if collapsed { 4.0 } else { idle_engine.gui_theme.SIDEBAR_W - 44.0 }
@@ -2301,6 +2319,7 @@ pub fn GuiApp.run(mut app: GuiApp, start_hidden: bool = false) needs { std.sys.E
                         },
                     )
                     if sh.is_open() {
+                        app.state.has_brand_font = register_brand_font(mut sh)
                         let sc = ui.Scene.open<GuiMsg>(1024u64, idle_engine.gui_theme.MAIN_W, idle_engine.gui_theme.MAIN_H)
                         if app.state.reduce_motion { sc.prefer(.Reduced) }
                         apply_main_titlebar(sh, app.state.sidebar_collapsed)
@@ -2325,6 +2344,9 @@ pub fn GuiApp.run(mut app: GuiApp, start_hidden: bool = false) needs { std.sys.E
                         ui.SurfaceMode.FloatingPanel { focus: .Activating },
                     )
                     if tsh.is_open() {
+                        if register_brand_font(mut tsh) {
+                            app.state.has_brand_font = true
+                        }
                         let _ = idle_engine.win32.Win32.ui_apply_tray_chrome(
                             tsh.host_handle(),
                             idle_engine.gui_theme.TRAY_W.to_i32(),

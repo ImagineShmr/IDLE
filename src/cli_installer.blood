@@ -262,6 +262,19 @@ pub fn install_windows_app() -> (bool, Vec<str>) needs { std.sys.Env, std.sys.Fs
         actions.push("Generated app icon at $ico_path")
     }
 
+    let font_src = std.path.join_in(.Windows, root, "assets\\fonts\\GeistMono-SemiBold.ttf")
+    if (std.sys.Fs.exists(font_src) ?? false) {
+        let font_dir = std.path.join_in(.Windows, install_dir, "fonts")
+        let _ = (try std.sys.Fs.make_dir_all(font_dir)).is_ok()
+        let font_dst = std.path.join_in(.Windows, font_dir, "GeistMono-SemiBold.ttf")
+        let fbytes = std.sys.Fs.read(font_src) catch {
+            std.sys.IoError { .. } => [],
+        }
+        if !fbytes.is_empty() && (try std.sys.Fs.write(font_dst, fbytes)).is_ok() {
+            actions.push("Installed Geist Mono font at $font_dst")
+        }
+    }
+
     let lnk_path = get_start_menu_shortcut_path()
     if (try std.path.parent_in(.Windows, lnk_path)).ok() is .Some(parent) {
         let _ = (try std.sys.Fs.make_dir_all(parent)).is_ok()

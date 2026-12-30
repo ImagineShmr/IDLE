@@ -82,8 +82,8 @@ pub fn font_title() -> ui.Font {
     ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
 }
 
-pub fn font_brand() -> ui.Font {
-    ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+pub fn font_brand(has_geist: bool = false) -> ui.Font {
+    ui.Font.sized(14.0, if has_geist { ui.FACE_USER } else { ui.FACE_MONO })
 }
 
 pub fn font_section() -> ui.Font {

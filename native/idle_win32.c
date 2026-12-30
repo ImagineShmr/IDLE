@@ -943,8 +943,14 @@ static int is_regular_browser_title(const char *title_lower, const char *exe_low
         return ends_with_ci(title_lower, " - brave") || strcmp(title_lower, "brave") == 0;
     }
     if (strcmp(exe_lower, "firefox.exe") == 0) {
-        // Regular Firefox titles end with " - Mozilla Firefox" or " \xe2\x80\x94 Mozilla Firefox" (em-dash)
-        return ends_with_ci(title_lower, "mozilla firefox");
+        // Firefox taskbar-tab PWAs use "<Title> in Mozilla Firefox" — never treat them as regular tabs.
+        if (strstr(title_lower, " in mozilla firefox") != NULL) {
+            return 0;
+        }
+        // Regular Firefox titles end with " - Mozilla Firefox" or " \xe2\x80\x94 Mozilla Firefox" (em-dash).
+        return ends_with_ci(title_lower, " - mozilla firefox")
+            || ends_with_ci(title_lower, " \xe2\x80\x94 mozilla firefox")
+            || strcmp(title_lower, "mozilla firefox") == 0;
     }
     return 0;
 }

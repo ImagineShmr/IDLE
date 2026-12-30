@@ -248,6 +248,9 @@ test "pwa matching and launch upgrade prefer installed Chrome PWA over generic -
 
     let ff_pref = idle_engine.discovery.match_pwa(pwas, "YT Music", "https://music.youtube.com", "firefox.exe")
     assert ff_pref is .Some(p) && p.browser == "firefox"
+
+    assert idle_engine.discovery.normalize_pwa_name("YouTube Music (Firefox PWA)") == "youtube music"
+    assert idle_engine.discovery.normalize_pwa_name("YT Music (Chrome PWA)") == "youtube music"
 }
 
 test "resolve_process_match skips proxy and firefox taskbar-tab PWAs" {

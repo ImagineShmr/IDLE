@@ -157,7 +157,15 @@ pub fn normalize_pwa_name(name: str) -> str {
     if norm.starts_with("yt ") {
         norm = "youtube ${norm[3..norm.len()]}"
     }
-    if norm.ends_with(" pwa") {
+    if norm.ends_with(" (firefox pwa)") {
+        norm = norm[0..(norm.len() - 14)].trim().clone()
+    } else if norm.ends_with(" (chrome pwa)") {
+        norm = norm[0..(norm.len() - 13)].trim().clone()
+    } else if norm.ends_with(" (edge pwa)") {
+        norm = norm[0..(norm.len() - 11)].trim().clone()
+    } else if norm.ends_with(" (brave pwa)") {
+        norm = norm[0..(norm.len() - 12)].trim().clone()
+    } else if norm.ends_with(" pwa") {
         norm = norm[0..(norm.len() - 4)].trim().clone()
     } else if norm.ends_with(" web") {
         norm = norm[0..(norm.len() - 4)].trim().clone()
