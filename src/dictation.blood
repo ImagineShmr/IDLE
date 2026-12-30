@@ -1,0 +1,237 @@
+namespace idle_engine.dictation
+
+pub const HEX_URL: str = "https://anoma.ly/hex/blood/"
+
+pub const MOD_CTRL: u32 = 1
+pub const MOD_ALT: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+pub const MOD_WIN: u32 = 8
+
+@derive(Copy)
+pub struct HotkeySpec {
+    pub mods: u32
+    pub vk: u32
+}
+
+/// Parses a human hotkey like "Ctrl+Alt+Space", "Ctrl+Shift+D", or "F9" into modifier bits + Win32 VK code.
+pub fn parse_hotkey(raw: str) -> Option<HotkeySpec> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let full_low = std.text.ascii_lower_str(trimmed)
+    match full_low {
+        "right-option" | "right-option-auto" | "right-option-tap" | "right-alt" | "ralt" => {
+            return .Some(HotkeySpec { mods: 0, vk: 0xA5 }) // VK_RMENU
+        },
+        "left-option" | "left-alt" | "lalt" | "option-auto" | "option-tap" | "option" | "alt" => {
+            return .Some(HotkeySpec { mods: 0, vk: 0xA4 }) // VK_LMENU
+        },
+        _ => (),
+    }
+    let parts = trimmed.split("+")
+    let mods: u32 = 0
+    let vk: u32 = 0
+
+    for i in 0..parts.len() {
+        let tok = std.text.ascii_lower_str(parts[i].trim())
+        if tok.is_empty() { continue }
+        match tok {
+            "ctrl" | "control" => mods = mods | MOD_CTRL,
+            "alt" | "option" => mods = mods | MOD_ALT,
+            "shift" => mods = mods | MOD_SHIFT,
+            "win" | "super" | "meta" | "cmd" => mods = mods | MOD_WIN,
+            "space" => vk = 0x20,
+            "enter" | "return" => vk = 0x0D,
+            "tab" => vk = 0x09,
+            "esc" | "escape" => vk = 0x1B,
+            "capslock" => vk = 0x14,
+            "f1" => vk = 0x70,
+            "f2" => vk = 0x71,
+            "f3" => vk = 0x72,
+            "f4" => vk = 0x73,
+            "f5" => vk = 0x74,
+            "f6" => vk = 0x75,
+            "f7" => vk = 0x76,
+            "f8" => vk = 0x77,
+            "f9" => vk = 0x78,
+            "f10" => vk = 0x79,
+            "f11" => vk = 0x7A,
+            "f12" => vk = 0x7B,
+            _ => {
+                if tok.len() == 1 {
+                    let ch = tok.byte(0)
+                    if ch >= 'a' && ch <= 'z' {
+                        vk = (ch - 'a' + 'A').to_u32()
+                    } else if ch >= '0' && ch <= '9' {
+                        vk = ch.to_u32()
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            },
+        }
+    }
+
+    if vk == 0 { return .None }
+    .Some(HotkeySpec { mods: mods, vk: vk })
+}
+
+pub fn normalize_phrase(s: str) -> str {
+    std.text.ascii_lower_str(s.trim())
+}
+
+pub fn is_wake_phrase(detected: str, wake_phrase: str) -> bool {
+    let d = normalize_phrase(detected)
+    let w = normalize_phrase(wake_phrase)
+    !d.is_empty() && !w.is_empty() && d == w
+}
+
+/// Locates Blood Hex (`blood-hex.exe` / `blood-hex.com`) or Hex 3 (`hex.com` / `hex.exe`).
+pub fn find_hex_exe(explicit_path: str = "") -> Option<str> needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    if !explicit_path.trim().is_empty() {
+        let p = explicit_path.trim()
+        if (std.sys.Fs.exists(p) ?? false) {
+            return .Some(p.clone())
+        }
+    }
+    let local_app = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let prog_files = std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"
+    let prog_files_x86 = std.sys.Env.var("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+
+    // Prefer Blood Hex (Hex 4) installs first.
+    let blood_candidates: Vec<str> = []
+    if !local_app.is_empty() {
+        blood_candidates.push(std.path.join_in(.Windows, local_app, "Programs\\BloodHex\\blood-hex.exe"))
+        blood_candidates.push(std.path.join_in(.Windows, local_app, "Programs\\Blood Hex\\blood-hex.exe"))
+        blood_candidates.push(std.path.join_in(.Windows, local_app, "Programs\\Hex\\blood-hex.exe"))
+        blood_candidates.push(std.path.join_in(.Windows, local_app, "blood-hex\\blood-hex.exe"))
+    }
+    blood_candidates.push(std.path.join_in(.Windows, prog_files, "BloodHex\\blood-hex.exe"))
+    blood_candidates.push(std.path.join_in(.Windows, prog_files, "Blood Hex\\blood-hex.exe"))
+    for i in 0..blood_candidates.len() {
+        if (std.sys.Fs.exists(blood_candidates[i]) ?? false) {
+            return .Some(blood_candidates[i].clone())
+        }
+    }
+    if idle_engine.win32.find_in_path("blood-hex.exe") is .Some(p) {
+        if (std.sys.Fs.exists(p) ?? false) {
+            return .Some(p)
+        }
+    }
+
+    // Fall back to Hex 3 (hex.com CLI / hex.exe).
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    if !appdata.is_empty() {
+        let cli_com = std.path.join_in(.Windows, appdata, "hex\\bin\\hex.com")
+        if (std.sys.Fs.exists(cli_com) ?? false) {
+            return .Some(cli_com)
+        }
+        let ver_file = std.path.join_in(.Windows, appdata, "hex\\current-version")
+        if (std.sys.Fs.exists(ver_file) ?? false) {
+            let ver = (std.sys.Fs.read_text(ver_file) ?? "").trim()
+            if !ver.is_empty() {
+                let ver_exe = std.path.join_in(.Windows, appdata, "hex\\versions\\$ver\\hex.exe")
+                if (std.sys.Fs.exists(ver_exe) ?? false) {
+                    return .Some(ver_exe)
+                }
+            }
+        }
+    }
+    if idle_engine.win32.find_in_path("hex.com") is .Some(p) {
+        if (std.sys.Fs.exists(p) ?? false) {
+            return .Some(p)
+        }
+    }
+    if idle_engine.win32.find_in_path("hex") is .Some(p) {
+        if (std.sys.Fs.exists(p) ?? false) {
+            return .Some(p)
+        }
+    }
+    let candidates: Vec<str> = []
+    if !local_app.is_empty() {
+        candidates.push(std.path.join_in(.Windows, local_app, "Programs\\Hex\\hex.exe"))
+        candidates.push(std.path.join_in(.Windows, local_app, "Programs\\Hex\\Hex.exe"))
+        candidates.push(std.path.join_in(.Windows, local_app, "Hex\\hex.exe"))
+        candidates.push(std.path.join_in(.Windows, local_app, "Programs\\Blood Hex\\hex.exe"))
+    }
+    candidates.push(std.path.join_in(.Windows, prog_files, "Hex\\hex.exe"))
+    candidates.push(std.path.join_in(.Windows, prog_files, "Hex\\Hex.exe"))
+    candidates.push(std.path.join_in(.Windows, prog_files_x86, "Hex\\hex.exe"))
+
+    for i in 0..candidates.len() {
+        if (std.sys.Fs.exists(candidates[i]) ?? false) {
+            return .Some(candidates[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn is_blood_hex(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path.trim())
+    low.ends_with("blood-hex.exe") || low.ends_with("blood-hex.com")
+}
+
+/// True only for Hex 3's `hex.com` CLI (supports `dictation toggle`).
+/// Blood Hex's `blood-hex.com` does not expose `dictation toggle`.
+pub fn is_hex_cli(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path.trim())
+    low.ends_with(".com") && !is_blood_hex(low)
+}
+
+pub fn is_hex_running() -> bool needs { idle_engine.win32.Win32 } {
+    idle_engine.win32.Win32.proc_is_running("blood-hex.exe") != 0
+        || idle_engine.win32.Win32.proc_is_running("hex.exe") != 0
+}
+
+/// Ensures Blood Hex / Hex is running and toggles dictation via Hex 3 CLI (`hex.com dictation toggle`)
+/// or the configured hotkey (auto-launching `blood-hex.exe` / `hex.exe` when closed).
+pub fn trigger_hex_dictation(cfg: idle_engine.config.DictationConfig) -> (bool, str) needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    if !cfg.enabled {
+        return (false, "Dictation disabled")
+    }
+    if std.text.ascii_upper_str(cfg.engine) != "HEX" {
+        return (false, "Built-in engine not installed; select Hex")
+    }
+    let .Some(exe) = find_hex_exe(cfg.hex_path) else {
+        return (false, "Hex not installed ($HEX_URL)")
+    }
+
+    if is_hex_cli(exe) {
+        let cwd = (try std.path.parent_in(.Windows, exe)).ok() ?? ""
+        let cmd = "${idle_engine.win32.quote_win_arg(exe)} dictation toggle"
+        let rc = idle_engine.win32.Win32.launch_shell_cmd(cmd, cwd)
+        if rc == 0 {
+            return (true, "Dictation toggled via Hex CLI")
+        }
+        return (false, "Failed to invoke Hex CLI")
+    }
+
+    let blood = is_blood_hex(exe)
+    let launch_exe = if blood && std.text.ascii_lower_str(exe).ends_with(".com") {
+        let dir = (try std.path.parent_in(.Windows, exe)).ok() ?? ""
+        let sibling = std.path.join_in(.Windows, dir, "blood-hex.exe")
+        if (std.sys.Fs.exists(sibling) ?? false) { sibling } else { exe.clone() }
+    } else {
+        exe.clone()
+    }
+
+    if !is_hex_running() {
+        let cwd = (try std.path.parent_in(.Windows, launch_exe)).ok() ?? ""
+        let pid: u32 = 0
+        let rc = idle_engine.win32.Win32.launch_process(launch_exe, idle_engine.win32.quote_win_arg(launch_exe), cwd, 0, mut pid)
+        if rc != 0 {
+            return (false, "Failed to launch Hex")
+        }
+        idle_engine.win32.Win32.sleep_ms(if blood { 900 } else { 600 })
+    }
+
+    let .Some(spec) = parse_hotkey(cfg.hotkey) else {
+        return (false, "Invalid dictation hotkey: ${cfg.hotkey}")
+    }
+    let rc = idle_engine.win32.Win32.send_hotkey(spec.mods, spec.vk)
+    if rc != 0 {
+        return (false, "Failed to send hotkey ${cfg.hotkey}")
+    }
+    (true, "Dictation active (${cfg.hotkey})")
+}

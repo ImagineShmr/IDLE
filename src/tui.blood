@@ -99,14 +99,8 @@ priv fn push_line(mut b: std.bytes.Bytes, row_text: str) {
 }
 
 priv fn add_log(mut hud: TerminalHud, msg: str) needs { idle_engine.win32.Win32 } {
-    let secs = (idle_engine.win32.Win32.unix_ms() / 1000) % 86400
-    let hh = secs / 3600
-    let mm = (secs % 3600) / 60
-    let ss = secs % 60
-    let h_s = if hh < 10 { "0$hh" } else { "$hh" }
-    let m_s = if mm < 10 { "0$mm" } else { "$mm" }
-    let s_s = if ss < 10 { "0$ss" } else { "$ss" }
-    hud.logs.push("\x1b[2m$h_s:$m_s:$s_s\x1b[0m $msg")
+    let ts = idle_engine.win32.local_hhmmss()
+    hud.logs.push("\x1b[2m$ts\x1b[0m $msg")
     if hud.scroll_offset > 0 { hud.scroll_offset += 1 }
     if hud.logs.len() > 300 {
         let kept: Vec<str> = [hud.logs[i].clone() for i in 1..hud.logs.len()]

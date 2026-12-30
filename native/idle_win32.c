@@ -151,6 +151,19 @@ uint64_t idle_unix_ms(void) {
     return (uli.QuadPart - epoch_diff) / 10000ULL;
 }
 
+int32_t idle_local_hhmmss(uint8_t *out, size_t cap) {
+    if (!out || cap < 8) return 0;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%02u:%02u:%02u",
+        (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    if (n <= 0) return 0;
+    if ((size_t)n > cap) n = (int)cap;
+    memcpy(out, buf, (size_t)n);
+    return (int32_t)n;
+}
+
 uint64_t idle_boot_time_sec(void) {
     uint64_t now_s = idle_unix_ms() / 1000ULL;
     uint64_t up_s = GetTickCount64() / 1000ULL;
@@ -587,51 +600,6 @@ int32_t idle_lnk_resolve(
     }
 
     free(wpath);
-    return rc;
-}
-
-int32_t idle_lnk_create(
-    const uint8_t *lnk_path, size_t lnk_len,
-    const uint8_t *target, size_t target_len,
-    const uint8_t *args, size_t args_len,
-    const uint8_t *cwd, size_t cwd_len,
-    const uint8_t *desc, size_t desc_len
-) {
-    int did_init = 0;
-    if (!ensure_com(&did_init)) return -1;
-
-    wchar_t *wlnk = utf8_to_wide_dup(lnk_path, lnk_len);
-    wchar_t *wtgt = utf8_to_wide_dup(target, target_len);
-    wchar_t *wargs = utf8_to_wide_dup(args, args_len);
-    wchar_t *wcwd = utf8_to_wide_dup(cwd, cwd_len);
-    wchar_t *wdesc = utf8_to_wide_dup(desc, desc_len);
-
-    int32_t rc = -1;
-    if (wlnk && wtgt && wargs && wcwd && wdesc) {
-        IShellLinkW *psl = NULL;
-        HRESULT hr = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&psl);
-        if (SUCCEEDED(hr) && psl) {
-            IShellLinkW_SetPath(psl, wtgt);
-            if (args_len > 0) IShellLinkW_SetArguments(psl, wargs);
-            if (cwd_len > 0) IShellLinkW_SetWorkingDirectory(psl, wcwd);
-            if (desc_len > 0) IShellLinkW_SetDescription(psl, wdesc);
-            IPersistFile *ppf = NULL;
-            hr = IShellLinkW_QueryInterface(psl, &IID_IPersistFile, (void **)&ppf);
-            if (SUCCEEDED(hr) && ppf) {
-                hr = IPersistFile_Save(ppf, wlnk, TRUE);
-                if (SUCCEEDED(hr)) rc = 0;
-                IPersistFile_Release(ppf);
-            }
-            IShellLinkW_Release(psl);
-        }
-    }
-
-    free(wlnk);
-    free(wtgt);
-    free(wargs);
-    free(wcwd);
-    free(wdesc);
-    if (did_init) CoUninitialize();
     return rc;
 }
 
@@ -1515,114 +1483,6 @@ int32_t idle_open_url(const uint8_t *url, size_t url_len) {
     return ((intptr_t)res > 32) ? 0 : -1;
 }
 
-// -------- Background Pipe Subprocess (Voice Keyword Engine) --------
-
-typedef struct {
-    HANDLE hproc;
-    HANDLE hread;
-} IdlePipeProc;
-
-uint64_t idle_spawn_pipe(const uint8_t *cmdline, size_t cmdline_len) {
-    wchar_t *wcmd = utf8_to_wide_dup(cmdline, cmdline_len);
-    if (!wcmd) return 0;
-
-    SECURITY_ATTRIBUTES sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE hread = NULL;
-    HANDLE hwrite = NULL;
-    if (!CreatePipe(&hread, &hwrite, &sa, 0)) {
-        free(wcmd);
-        return 0;
-    }
-    SetHandleInformation(hread, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = hwrite;
-    si.hStdError = NULL;
-    si.hStdInput = NULL;
-
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-    BOOL ok = CreateProcessW(
-        NULL,
-        wcmd,
-        NULL,
-        NULL,
-        TRUE,
-        CREATE_NO_WINDOW,
-        NULL,
-        NULL,
-        &si,
-        &pi
-    );
-    free(wcmd);
-    CloseHandle(hwrite);
-    if (!ok) {
-        CloseHandle(hread);
-        return 0;
-    }
-    CloseHandle(pi.hThread);
-
-    IdlePipeProc *p = (IdlePipeProc *)malloc(sizeof(IdlePipeProc));
-    if (!p) {
-        TerminateProcess(pi.hProcess, 0);
-        CloseHandle(pi.hProcess);
-        CloseHandle(hread);
-        return 0;
-    }
-    p->hproc = pi.hProcess;
-    p->hread = hread;
-    return (uint64_t)(uintptr_t)p;
-}
-
-int32_t idle_pipe_read_line(uint64_t handle, uint8_t *out, size_t cap) {
-    if (!handle || !out || cap == 0) return -1;
-    IdlePipeProc *p = (IdlePipeProc *)(uintptr_t)handle;
-    DWORD avail = 0;
-    if (!PeekNamedPipe(p->hread, NULL, 0, NULL, &avail, NULL)) {
-        return -1;
-    }
-    if (avail == 0) {
-        return 0;
-    }
-    size_t pos = 0;
-    while (pos < cap) {
-        DWORD got = 0;
-        uint8_t ch = 0;
-        if (!ReadFile(p->hread, &ch, 1, &got, NULL) || got == 0) {
-            break;
-        }
-        if (ch == '\n') break;
-        if (ch != '\r') {
-            out[pos++] = ch;
-        }
-        if (!PeekNamedPipe(p->hread, NULL, 0, NULL, &avail, NULL) || avail == 0) {
-            break;
-        }
-    }
-    return (int32_t)pos;
-}
-
-void idle_pipe_close(uint64_t handle) {
-    if (!handle) return;
-    IdlePipeProc *p = (IdlePipeProc *)(uintptr_t)handle;
-    if (p->hproc) {
-        TerminateProcess(p->hproc, 0);
-        WaitForSingleObject(p->hproc, 500);
-        CloseHandle(p->hproc);
-    }
-    if (p->hread) {
-        CloseHandle(p->hread);
-    }
-    free(p);
-}
-
 // -------- SAPI5 TTS (async COM thread) --------
 
 typedef struct {
@@ -1671,4 +1531,45 @@ void idle_tts_speak_async(const uint8_t *text, size_t len, int32_t rate, int32_t
         free(args->text);
         free(args);
     }
+}
+
+// -------- Global Hotkey Injection (Hex Dictation Trigger) --------
+
+int32_t idle_send_hotkey(uint32_t mods, uint32_t vk) {
+    if (vk == 0) return -1;
+    INPUT inputs[10];
+    memset(inputs, 0, sizeof(inputs));
+    int count = 0;
+
+    WORD mod_keys[4];
+    int mod_count = 0;
+    if (mods & 1u) mod_keys[mod_count++] = VK_CONTROL;
+    if (mods & 2u) mod_keys[mod_count++] = VK_MENU;
+    if (mods & 4u) mod_keys[mod_count++] = VK_SHIFT;
+    if (mods & 8u) mod_keys[mod_count++] = VK_LWIN;
+
+    for (int i = 0; i < mod_count; i++) {
+        inputs[count].type = INPUT_KEYBOARD;
+        inputs[count].ki.wVk = mod_keys[i];
+        count++;
+    }
+    DWORD ext = (vk == VK_RMENU || vk == VK_RCONTROL) ? KEYEVENTF_EXTENDEDKEY : 0u;
+    inputs[count].type = INPUT_KEYBOARD;
+    inputs[count].ki.wVk = (WORD)vk;
+    inputs[count].ki.dwFlags = ext;
+    count++;
+
+    inputs[count].type = INPUT_KEYBOARD;
+    inputs[count].ki.wVk = (WORD)vk;
+    inputs[count].ki.dwFlags = ext | KEYEVENTF_KEYUP;
+    count++;
+    for (int i = mod_count - 1; i >= 0; i--) {
+        inputs[count].type = INPUT_KEYBOARD;
+        inputs[count].ki.wVk = mod_keys[i];
+        inputs[count].ki.dwFlags = KEYEVENTF_KEYUP;
+        count++;
+    }
+
+    UINT sent = SendInput((UINT)count, inputs, sizeof(INPUT));
+    return (sent == (UINT)count) ? 0 : -1;
 }

@@ -2,11 +2,17 @@ Package {
     name: "idle_engine"
     version: "2.0.0"
     entry: "idle_engine.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+    ]
     ffi: Ffi {
         symbols: ["idle_*"]
         windows: Link {
-            c_sources: ["native/idle_win32.c"]
-            libs: ["winmm", "ole32", "oleaut32", "uuid", "shell32", "advapi32", "user32", "kernel32", "shlwapi", "ntdll"]
+            c_sources: ["native/idle_win32.c", "native/idle_sapi.c", "native/idle_taskschd.c", "native/idle_tray_win32.c"]
+            libs: ["winmm", "ole32", "oleaut32", "uuid", "shell32", "advapi32", "user32", "kernel32", "shlwapi", "ntdll", "taskschd", "sapi", "dwmapi", "gdi32", "version"]
         }
     }
 }

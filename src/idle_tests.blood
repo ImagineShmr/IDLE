@@ -271,22 +271,33 @@ test "cli script generators point directly to native idle-engine.exe" {
     assert !ps.contains("python.exe")
 }
 
-test "autostart task script and run value format safely" {
-    let exe = "C:\\My Project\\IDLE's App\\bin\\idle-engine.exe"
-    let cwd = "C:\\My Project\\IDLE's App\\bin"
-    let script = idle_engine.autostart.build_task_script(exe, "--hud", cwd)
-    assert script.contains("Register-ScheduledTask")
-    assert script.contains("-AtLogOn")
-    assert script.contains("-LogonType Interactive")
-    assert script.contains("-RunLevel Limited")
-    assert script.contains("-AllowStartIfOnBatteries")
-    assert script.contains("$$env:USERDOMAIN")
-    assert script.contains("$$env:USERNAME")
-    assert script.contains("'C:\\My Project\\IDLE''s App\\bin\\idle-engine.exe'")
-    assert script.contains("-Argument '--hud'")
-    assert script.contains("-WorkingDirectory 'C:\\My Project\\IDLE''s App\\bin'")
-    assert idle_engine.autostart.build_run_value(exe, "--hud") == "\"C:\\My Project\\IDLE's App\\bin\\idle-engine.exe\" --hud"
+test "autostart args and run value format safely" {
+    let exe = "C:\\My Project\\IDLE\\bin\\idle-engine.exe"
+    assert idle_engine.autostart.default_autostart_args(exe, true) == "--tray"
+    assert idle_engine.autostart.default_autostart_args(exe, false) == "--hud"
+    assert idle_engine.autostart.default_autostart_args("C:\\MyProject\\IDLE\\start_idle.bat", true) == ""
+    assert idle_engine.autostart.build_run_value(exe, "--tray") == "\"C:\\My Project\\IDLE\\bin\\idle-engine.exe\" --tray"
     assert idle_engine.autostart.build_run_value("C:\\MyProject\\IDLE\\start_idle.bat", "") == "\"C:\\MyProject\\IDLE\\start_idle.bat\""
+}
+
+test "dictation hotkey parsing and wake phrase matching" {
+    let spec = idle_engine.dictation.parse_hotkey("Ctrl+Alt+Space")
+    assert spec is .Some(s) && s.mods == 3 && s.vk == 0x20
+
+    let f9 = idle_engine.dictation.parse_hotkey("F9")
+    assert f9 is .Some(s2) && s2.mods == 0 && s2.vk == 0x78
+
+    assert idle_engine.dictation.parse_hotkey("Ctrl+") is .None
+    assert idle_engine.dictation.is_wake_phrase("Listen Up", "listen up")
+    assert !idle_engine.dictation.is_wake_phrase("wake up", "listen up")
+    assert idle_engine.dictation.is_hex_cli("C:\\Users\\test\\AppData\\Roaming\\hex\\bin\\hex.com")
+    assert !idle_engine.dictation.is_hex_cli("C:\\Program Files\\Hex\\hex.exe")
+    assert !idle_engine.dictation.is_hex_cli("C:\\Users\\test\\AppData\\Local\\Programs\\BloodHex\\blood-hex.com")
+    assert idle_engine.dictation.is_blood_hex("C:\\Users\\test\\AppData\\Local\\Programs\\BloodHex\\blood-hex.exe")
+    let ralt = idle_engine.dictation.parse_hotkey("right-option-auto")
+    assert ralt is .Some(s3) && s3.mods == 0 && s3.vk == 0xA5
+    let lalt = idle_engine.dictation.parse_hotkey("left-alt")
+    assert lalt is .Some(s4) && s4.mods == 0 && s4.vk == 0xA4
 }
 
 test "live windows discovers installed YouTube Music PWA and resolves idle root" {

@@ -1,0 +1,2360 @@
+/// Pure native Blood desktop app (`pkg/ui` D3D12 + DirectWrite + DirectComposition + UIA)
+/// with Win32 system tray icon and native Windows 11 unified titlebar (`46x32` caption buttons).
+namespace idle_engine.gui
+
+@derive(Copy, Eq)
+priv enum NavTab {
+    Monitor
+    Apps
+    Settings
+}
+
+@derive(Copy, Eq)
+priv enum AppsFilter {
+    All
+    Enabled
+    WebApps
+}
+
+@derive(Copy, Eq)
+priv enum AppRule {
+    Maximize
+    PreserveSession
+    Default
+}
+
+priv struct DeviceItem {
+    index: i32
+    name: str
+}
+
+priv struct EventItem {
+    time: str
+    text: str
+    tone: u8 = 0 // 0=muted, 1=ink, 2=live, 3=warning, 4=danger
+}
+
+priv struct AppRow {
+    id: str
+    name: str
+    target: str
+    app_type: idle_engine.state.AppType
+    args: Vec<str>
+    enabled: bool
+    running: bool
+    is_pwa: bool
+    preserve_session: bool
+    delay_ms: u64
+    process_match: Option<str>
+    working_directory: Option<str>
+    maximize: bool
+}
+
+@derive(Copy)
+priv enum GuiAction {
+    TogglePause
+    LaunchAll
+    ClearEvents
+    Calibrate
+    ScanApps
+    SaveApps
+    SetMode { mode: idle_engine.state.TriggerMode }
+    SetPattern { pattern: idle_engine.state.ClapPattern }
+    SetKeywords
+    SetDictation
+    OpenHexUrl
+    SetAudio
+    SetAutostart { enabled: bool }
+    ReinstallCli
+    TriggerDictate
+    OpenMain
+    CloseTray
+    Quit
+}
+
+priv enum GuiMsg {
+    Noop
+    ToggleSidebar
+    SelectTab { tab: NavTab }
+    TogglePause
+    LaunchAll
+    ClearEvents
+    Calibrate
+    SearchChanged { text: str }
+    ClearSearch
+    SetFilter { filter: AppsFilter }
+    ToggleAppEnabled { id: str }
+    RemoveApp { id: str }
+    ToggleRuleMenu { id: str }
+    PickAppRule { id: str, rule: AppRule }
+    ClosePopovers
+    ScanApps
+    OpenAddForm
+    CancelAddForm
+    AddNameChanged { text: str }
+    AddTargetChanged { text: str }
+    CommitAddApp
+    DiscardApps
+    SaveApps
+    SetMode { mode: idle_engine.state.TriggerMode }
+    SetPattern { pattern: idle_engine.state.ClapPattern }
+    RemoveKeyword { kw: str }
+    OpenAddKeyword
+    CancelAddKeyword
+    KeywordDraftChanged { text: str }
+    CommitKeyword
+    ToggleDictation
+    WakePhraseChanged { text: str }
+    SetDictEngine { engine: str }
+    HotkeyChanged { text: str }
+    OpenHexUrl
+    ToggleDeviceMenu
+    PickDevice { dev: Option<i32> }
+    SetPeakThreshold { val: f32 }
+    SetCrestThreshold { val: f32 }
+    CooldownDraftChanged { text: str }
+    ToggleAutostart
+    ReinstallCli
+    TriggerDictate
+    OpenMainFromTray
+    CloseTray
+    QuitApp
+}
+
+/// Pure UI model handed to `draw` and mutated by `on` without I/O inside callbacks.
+priv struct GuiState {
+    tab: NavTab = .Monitor
+    sidebar_collapsed: bool = false
+    sidebar_w: f32 = idle_engine.gui_theme.SIDEBAR_W
+
+    status_label: str = "Connecting"
+    status_tone: u8 = 0 // 0=muted, 1=live, 2=warning, 3=danger, 4=active, 5=paused
+    paused: bool = false
+    calibrating: bool = false
+    dictating: bool = false
+    mic_available: bool = false
+
+    peak: f64 = 0.0
+    crest: f64 = 1.0
+    peak_threshold: f64 = 0.18
+    crest_threshold: f64 = 3.0
+    cooldown_draft: str = "2500"
+    cooldown_ms: u64 = 2500
+
+    trigger_mode: idle_engine.state.TriggerMode = .Hybrid
+    pattern: idle_engine.state.ClapPattern = .DoubleClap
+    keywords: Vec<str> = []
+    adding_keyword: bool = false
+    keyword_draft: str = ""
+
+    dict_enabled: bool = true
+    dict_wake_phrase: str = "listen up"
+    dict_engine: str = "HEX"
+    dict_hotkey: str = "Ctrl+Alt+Space"
+    hex_installed: bool = false
+
+    device_index: Option<i32> = .None
+    devices: Vec<DeviceItem> = []
+    device_menu_open: bool = false
+
+    autostart: bool = false
+    cli_installed: bool = false
+
+    events: Vec<EventItem> = []
+    committed_apps: Vec<AppRow> = []
+    draft_apps: Vec<AppRow> = []
+    apps_filter: AppsFilter = .All
+    search_query: str = ""
+    open_rule_id: str = ""
+
+    add_form_open: bool = false
+    add_name: str = ""
+    add_target: str = ""
+    next_staged_seq: u64 = 1
+
+    actions: Vec<GuiAction> = []
+    dirty_model: bool = false
+    reduce_motion: bool = false
+}
+
+priv fn fmt_fixed(val: f64, decimals: u64) -> str {
+    let clamped = if val < 0.0 { 0.0 } else { val }
+    if decimals == 0 {
+        return "${std.f64.round(clamped).to_i64()}"
+    }
+    let scale: f64 = if decimals == 1 { 10.0 } else { 100.0 }
+    let scaled = std.f64.round(clamped * scale).to_i64()
+    let divisor: i64 = if decimals == 1 { 10 } else { 100 }
+    let whole = scaled / divisor
+    let frac = scaled - whole * divisor
+    if decimals == 1 {
+        "$whole.$frac"
+    } else if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn app_row_rule(r: AppRow) -> AppRule {
+    if r.preserve_session { .PreserveSession }
+    else if r.maximize { .Maximize }
+    else { .Default }
+}
+
+priv fn app_rule_label(rule: AppRule) -> str {
+    match rule {
+        .PreserveSession => "Preserve session",
+        .Maximize => "Maximize",
+        .Default => "Default",
+    }
+}
+
+priv fn is_row_modified(draft: AppRow, base: AppRow) -> bool {
+    draft.enabled != base.enabled
+        || draft.maximize != base.maximize
+        || draft.preserve_session != base.preserve_session
+        || draft.name != base.name
+        || draft.target != base.target
+}
+
+priv fn find_committed(s: GuiState, id: str) -> Option<AppRow> {
+    for i in 0..s.committed_apps.len() {
+        if s.committed_apps[i].id == id {
+            return .Some(s.committed_apps[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn count_dirty(s: GuiState) -> u64 {
+    let changes: u64 = 0
+    for i in 0..s.draft_apps.len() {
+        let d = s.draft_apps[i]
+        match find_committed(s, d.id) {
+            .None => changes += 1,
+            .Some(b) => { if is_row_modified(d, b) { changes += 1 } },
+        }
+    }
+    for i in 0..s.committed_apps.len() {
+        let cid = s.committed_apps[i].id
+        let found = for j in 0..s.draft_apps.len() {
+            if s.draft_apps[j].id == cid { break true }
+        } else {
+            false
+        }
+        if !found { changes += 1 }
+    }
+    changes
+}
+
+priv fn clone_rows(rows: [AppRow]) -> Vec<AppRow> {
+    let out: Vec<AppRow> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].clone())
+    }
+    out
+}
+
+priv fn tone_color(p: idle_engine.gui_theme.Palette, tone: u8) -> ui.Color {
+    match tone {
+        1 => p.live,
+        2 => p.warning,
+        3 => p.danger,
+        4 => p.ink,
+        _ => p.ink_subtle,
+    }
+}
+
+priv fn event_text_color(p: idle_engine.gui_theme.Palette, tone: u8) -> ui.Color {
+    match tone {
+        1 => p.ink,
+        2 => p.ink,
+        3 => p.warning,
+        4 => p.danger,
+        _ => p.ink_muted,
+    }
+}
+
+priv fn apply_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    match move msg {
+        .Noop => (),
+        .ToggleSidebar => {
+            s.sidebar_collapsed = !s.sidebar_collapsed
+            s.dirty_model = true
+        },
+        .SelectTab { tab } => {
+            s.tab = tab
+            s.open_rule_id = ""
+            s.device_menu_open = false
+            s.dirty_model = true
+        },
+        .TogglePause => s.actions.push(.TogglePause),
+        .LaunchAll => s.actions.push(.LaunchAll),
+        .ClearEvents => s.actions.push(.ClearEvents),
+        .Calibrate => s.actions.push(.Calibrate),
+        .SearchChanged { text } => {
+            s.search_query = move text
+            s.open_rule_id = ""
+            s.dirty_model = true
+        },
+        .ClearSearch => {
+            s.search_query = ""
+            s.dirty_model = true
+        },
+        .SetFilter { filter } => {
+            s.apps_filter = filter
+            s.open_rule_id = ""
+            s.dirty_model = true
+        },
+        .ToggleAppEnabled { id } => {
+            for i in 0..s.draft_apps.len() {
+                if s.draft_apps[i].id == id {
+                    s.draft_apps[i].enabled = !s.draft_apps[i].enabled
+                    break
+                }
+            }
+            s.dirty_model = true
+        },
+        .RemoveApp { id } => {
+            let next: Vec<AppRow> = []
+            for i in 0..s.draft_apps.len() {
+                if s.draft_apps[i].id != id {
+                    next.push(s.draft_apps[i].clone())
+                }
+            }
+            s.draft_apps = move next
+            if s.open_rule_id == id { s.open_rule_id = "" }
+            s.dirty_model = true
+        },
+        .ToggleRuleMenu { id } => {
+            s.open_rule_id = if s.open_rule_id == id { "" } else { move id }
+            s.device_menu_open = false
+            s.dirty_model = true
+        },
+        .PickAppRule { id, rule } => {
+            for i in 0..s.draft_apps.len() {
+                if s.draft_apps[i].id == id {
+                    match rule {
+                        .PreserveSession => {
+                            s.draft_apps[i].preserve_session = true
+                            s.draft_apps[i].maximize = true
+                        },
+                        .Maximize => {
+                            s.draft_apps[i].preserve_session = false
+                            s.draft_apps[i].maximize = true
+                        },
+                        .Default => {
+                            s.draft_apps[i].preserve_session = false
+                            s.draft_apps[i].maximize = false
+                        },
+                    }
+                    break
+                }
+            }
+            s.open_rule_id = ""
+            s.dirty_model = true
+        },
+        .ClosePopovers => {
+            s.open_rule_id = ""
+            s.device_menu_open = false
+            s.dirty_model = true
+        },
+        .ScanApps => s.actions.push(.ScanApps),
+        .OpenAddForm => {
+            s.add_form_open = true
+            s.open_rule_id = ""
+            s.dirty_model = true
+        },
+        .CancelAddForm => {
+            s.add_form_open = false
+            s.add_name = ""
+            s.add_target = ""
+            s.dirty_model = true
+        },
+        .AddNameChanged { text } => {
+            s.add_name = move text
+        },
+        .AddTargetChanged { text } => {
+            s.add_target = move text
+        },
+        .CommitAddApp => {
+            let name = s.add_name.trim()
+            let target = s.add_target.trim()
+            if !name.is_empty() && !target.is_empty() {
+                let is_url = target.starts_with("http://") || target.starts_with("https://")
+                let seq = s.next_staged_seq
+                s.next_staged_seq += 1
+                s.draft_apps.push(AppRow {
+                    id: "staged_$seq",
+                    name: name.clone(),
+                    target: target.clone(),
+                    app_type: if is_url { .Url } else { .Executable },
+                    args: [],
+                    enabled: true,
+                    running: false,
+                    is_pwa: is_url,
+                    preserve_session: idle_engine.config.is_zed_exe(target),
+                    delay_ms: 250,
+                    process_match: .None,
+                    working_directory: .None,
+                    maximize: true,
+                })
+                s.add_form_open = false
+                s.add_name = ""
+                s.add_target = ""
+                s.dirty_model = true
+            }
+        },
+        .DiscardApps => {
+            s.draft_apps = clone_rows(s.committed_apps.view_of())
+            s.add_form_open = false
+            s.open_rule_id = ""
+            s.dirty_model = true
+        },
+        .SaveApps => s.actions.push(.SaveApps),
+        .SetMode { mode } => {
+            s.trigger_mode = mode
+            s.actions.push(.SetMode { mode })
+            s.dirty_model = true
+        },
+        .SetPattern { pattern } => {
+            s.pattern = pattern
+            s.actions.push(.SetPattern { pattern })
+            s.dirty_model = true
+        },
+        .RemoveKeyword { kw } => {
+            let next: Vec<str> = []
+            for i in 0..s.keywords.len() {
+                if s.keywords[i] != kw {
+                    next.push(s.keywords[i].clone())
+                }
+            }
+            s.keywords = move next
+            s.actions.push(.SetKeywords)
+            s.dirty_model = true
+        },
+        .OpenAddKeyword => {
+            s.adding_keyword = true
+            s.keyword_draft = ""
+            s.dirty_model = true
+        },
+        .CancelAddKeyword => {
+            s.adding_keyword = false
+            s.keyword_draft = ""
+            s.dirty_model = true
+        },
+        .KeywordDraftChanged { text } => {
+            s.keyword_draft = move text
+        },
+        .CommitKeyword => {
+            let t = s.keyword_draft.trim()
+            if !t.is_empty() && !s.keywords.contains(t) {
+                s.keywords.push(t.clone())
+                s.actions.push(.SetKeywords)
+            }
+            s.adding_keyword = false
+            s.keyword_draft = ""
+            s.dirty_model = true
+        },
+        .ToggleDictation => {
+            s.dict_enabled = !s.dict_enabled
+            s.actions.push(.SetDictation)
+            s.dirty_model = true
+        },
+        .WakePhraseChanged { text } => {
+            s.dict_wake_phrase = move text
+            s.actions.push(.SetDictation)
+        },
+        .SetDictEngine { engine } => {
+            s.dict_engine = move engine
+            s.actions.push(.SetDictation)
+            s.dirty_model = true
+        },
+        .HotkeyChanged { text } => {
+            s.dict_hotkey = move text
+            s.actions.push(.SetDictation)
+        },
+        .OpenHexUrl => s.actions.push(.OpenHexUrl),
+        .ToggleDeviceMenu => {
+            s.device_menu_open = !s.device_menu_open
+            s.open_rule_id = ""
+            s.dirty_model = true
+        },
+        .PickDevice { dev } => {
+            s.device_index = dev
+            s.device_menu_open = false
+            s.actions.push(.SetAudio)
+            s.dirty_model = true
+        },
+        .SetPeakThreshold { val } => {
+            s.peak_threshold = std.f64.clamp(val.to_f64(), 0.02, 0.60)
+            s.actions.push(.SetAudio)
+            s.dirty_model = true
+        },
+        .SetCrestThreshold { val } => {
+            s.crest_threshold = std.f64.clamp(val.to_f64(), 1.5, 6.0)
+            s.actions.push(.SetAudio)
+            s.dirty_model = true
+        },
+        .CooldownDraftChanged { text } => {
+            s.cooldown_draft = move text
+            if (try std.num.parse_u64(s.cooldown_draft.trim())).ok() is .Some(n) {
+                s.cooldown_ms = std.num.clamp(n, 500, 15000)
+                s.actions.push(.SetAudio)
+            }
+        },
+        .ToggleAutostart => {
+            let next = !s.autostart
+            s.actions.push(.SetAutostart { enabled: next })
+            s.dirty_model = true
+        },
+        .ReinstallCli => s.actions.push(.ReinstallCli),
+        .TriggerDictate => s.actions.push(.TriggerDictate),
+        .OpenMainFromTray => s.actions.push(.OpenMain),
+        .CloseTray => s.actions.push(.CloseTray),
+        .QuitApp => s.actions.push(.Quit),
+    }
+    move cmds
+}
+
+// =========================================================================
+// Shared UI primitives (adapted to zinc light + Blood Hex spacing/motion)
+// =========================================================================
+
+priv fn pill_btn(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    label: str,
+    w: ui.Sizing,
+    h: f32,
+    box_st: ui.StyleId,
+    txt_st: ui.StyleId,
+    move msg: GuiMsg,
+) {
+    v.stack(key, ui.Box { w, h: .Fixed { pt: h }, style: box_st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        v.row("c", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("t", label, txt_st)
+        }
+    }
+}
+
+priv fn btn_primary(mut v: ui.View<GuiMsg>, key: str, label: str, disabled: bool, move msg: GuiMsg) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let bg = if disabled { p.ink_subtle } else { p.ink }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 0.0)
+        radius: idle_engine.gui_theme.R_CONTROL
+        bg: .Some(bg)
+        hover_bg: .Some(if disabled { bg } else { p.accent_hover })
+        pressed_bg: .Some(if disabled { bg } else { p.ink })
+        opacity: if disabled { 0.65 } else { 1.0 }
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(p.accent_fg)
+        font: idle_engine.gui_theme.font_body_med()
+    })
+    pill_btn(mut v, key, label, .Hug, idle_engine.gui_theme.BTN_H, st, txt_st, if disabled { GuiMsg.Noop } else { move msg })
+}
+
+priv fn btn_secondary(mut v: ui.View<GuiMsg>, key: str, label: str, move msg: GuiMsg) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 0.0)
+        radius: idle_engine.gui_theme.R_CONTROL
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        bg: .Some(p.surface)
+        hover_bg: .Some(p.sidebar)
+        pressed_bg: .Some(p.hover)
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(p.ink)
+        font: idle_engine.gui_theme.font_body_med()
+    })
+    pill_btn(mut v, key, label, .Hug, idle_engine.gui_theme.BTN_H, st, txt_st, move msg)
+}
+
+priv fn btn_sm_secondary(mut v: ui.View<GuiMsg>, key: str, label: str, move msg: GuiMsg) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 0.0)
+        radius: idle_engine.gui_theme.R_CONTROL
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        bg: .Some(p.bg)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.border)
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(p.ink)
+        font: idle_engine.gui_theme.font_small_med()
+    })
+    pill_btn(mut v, key, label, .Hug, idle_engine.gui_theme.BTN_SM_H, st, txt_st, move msg)
+}
+
+priv fn btn_sm_primary(mut v: ui.View<GuiMsg>, key: str, label: str, move msg: GuiMsg) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 0.0)
+        radius: idle_engine.gui_theme.R_CONTROL
+        bg: .Some(p.ink)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.ink)
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(p.accent_fg)
+        font: idle_engine.gui_theme.font_small_med()
+    })
+    pill_btn(mut v, key, label, .Hug, idle_engine.gui_theme.BTN_SM_H, st, txt_st, move msg)
+}
+
+priv fn status_pill(mut v: ui.View<GuiMsg>, key: str, label: str, tone: u8) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let col = tone_color(p, tone)
+    let dot_r = if tone == 5 || tone == 0 { 1.0 } else { 3.0 }
+    let dot_st = v.style(ui.Style { bg: .Some(col), radius: dot_r })
+    let txt_st = v.style(ui.Style { color: .Some(col), font: idle_engine.gui_theme.font_small_med() })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn zinc_switch(mut v: ui.View<GuiMsg>, key: str, on: bool, move msg: GuiMsg) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let track_bg = if on { p.ink } else { p.border_strong }
+    let thumb_x: f32 = if on { 18.0 } else { 2.0 }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg)
+        corners: .Capsule
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        corners: .Capsule
+        shadow_blur: 2.0
+        shadow_dy: 0.5
+        shadow_alpha: 0.20
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.button_box("hit", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()) }), move msg)
+        v.describe_switch(on)
+        v.row("track", ui.Box { w: .Fill, h: .Fill, style: track_st, align: .Center, pad: ui.Insets { left: thumb_x, top: 2.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+            v.decorative()
+            v.rect("thumb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: thumb_st })
+        }
+    }
+}
+
+priv fn zinc_segments(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    labels: [str],
+    selected: u64,
+    total_w: f32,
+    pick: |u64| -> GuiMsg,
+) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let n = labels.len()
+    if n == 0 { return }
+    let inner_w = total_w - 4.0
+    let seg_w = inner_w / n.to_f32()
+    let shell_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: idle_engine.gui_theme.R_CONTROL
+        pad: ui.Insets.all(2.0)
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: idle_engine.gui_theme.R_INNER
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    let lead_x = selected.to_f32() * seg_w
+    v.stack(key, ui.Box { w: .Fixed { pt: total_w }, h: .Fixed { pt: 28.0 }, style: shell_st }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            if lead_x > 0.0 {
+                v.spacer("pad", .Fixed { pt: lead_x }, .Fill)
+            }
+            v.rect("thumb", ui.Box { w: .Fixed { pt: seg_w }, h: .Fill, style: thumb_st })
+        }
+        v.row("btns", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..n {
+                let is_sel = i == selected
+                let st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    radius: idle_engine.gui_theme.R_INNER
+                })
+                let tst = v.style(ui.Style {
+                    color: .Some(if is_sel { p.ink } else { p.ink_muted })
+                    hover_color: .Some(p.ink)
+                    font: ui.Font.sized(12.0, if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                })
+                pill_btn(mut v, labels[i], labels[i], .Fixed { pt: seg_w }, 24.0, st, tst, pick(i))
+            }
+        }
+    }
+}
+
+priv fn meter_bar(mut v: ui.View<GuiMsg>, key: str, peak: f64, threshold: f64, h: f32) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let ratio = std.f64.clamp(peak, 0.0, 1.0).to_f32()
+    let thresh = std.f64.clamp(threshold, 0.02, 0.98).to_f32()
+    let hot = peak >= threshold && peak > 0.0
+    let track_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        radius: 3.0
+        clip_children: false
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(if hot { p.danger } else { p.ink })
+        radius: 3.0
+        transition: .Curve(motion.INSTANT.enter)
+    })
+    let marker_st = v.style(ui.Style { bg: .Some(p.danger), radius: 1.0 })
+    // Represent bar fill as proportional row children (Fill fractions via spacer? Fixed 100-step grid via ratio)
+    let fill_pct = (ratio * 100.0).to_u64()
+    let thresh_pct = (thresh * 100.0).to_u64()
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        v.row("track", ui.Box { w: .Fill, h: .Fill, style: track_st }) { mut v =>
+            v.decorative()
+            if fill_pct > 0 {
+                // Proportional fill using Fr-like grid via fixed scale inside track? Use canvas or fractional width via 2-col grid.
+                let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(fill_pct.to_f32()), ui.GridTrack.fr((100u64 - std.num.min(fill_pct, 100u64)).to_f32())]
+                v.grid("fg", ui.Box { w: .Fill, h: .Fill }, cols) { mut v =>
+                    v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+                    v.spacer("rest", .Fill, .Fill)
+                }
+            }
+        }
+        let left_fr = std.num.max(thresh_pct, 1u64).to_f32()
+        let right_fr = std.num.max(100u64 - std.num.min(thresh_pct, 99u64), 1u64).to_f32()
+        let mcols: [ui.GridTrack; 3] = [ui.GridTrack.fr(left_fr), ui.GridTrack.fixed(2.0), ui.GridTrack.fr(right_fr)]
+        v.grid("mark_g", ui.Box { w: .Fill, h: .Fill }, mcols) { mut v =>
+            v.decorative()
+            v.spacer("l", .Fill, .Fill)
+            v.rect("tick", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: marker_st })
+            v.spacer("r", .Fill, .Fill)
+        }
+    }
+}
+
+priv fn rule_row_trigger_and_menu(
+    mut v: ui.View<GuiMsg>,
+    row_id: str,
+    rule: AppRule,
+    show_preserve: bool,
+    open: bool,
+) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let lbl = app_rule_label(rule)
+    let id_toggle = row_id.clone()
+    let trig_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.bg)
+        border_w: 1.0
+        border: .Some(if open { p.border_strong } else { ui.Color.clear() })
+        hover_border: .Some(p.border)
+        radius: idle_engine.gui_theme.R_INNER
+        pad: ui.Insets.xy(6.0, 3.0)
+        transition: .Curve(motion.SWIFT.enter)
+    })
+    v.col("rule_wrap", ui.Box { w: .Fixed { pt: 138.0 }, h: .Hug, gap: 4.0 }) { mut v =>
+        v.stack("trigger", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, style: trig_st }) { mut v =>
+            v.on_click(GuiMsg.ToggleRuleMenu { id: id_toggle })
+            v.describe_click_label("Change launch rule")
+            v.row("trig_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                v.decorative()
+                v.text("lbl", lbl, v.style(ui.Style {
+                    color: .Some(if rule is .PreserveSession { p.ink } else { p.ink_muted })
+                    font: idle_engine.gui_theme.font_small()
+                }))
+                v.system_symbol(
+                    "chev",
+                    if open { "chevron.up" } else { "chevron.down" },
+                    12.0, 10.0, 1u8,
+                    .Color { color: p.ink_subtle },
+                )
+            }
+        }
+        if open {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: idle_engine.gui_theme.R_CONTROL
+                pad: ui.Insets.all(4.0)
+                shadow_blur: 12.0
+                shadow_dy: 4.0
+                shadow_alpha: 0.14
+                overlay: true
+                blocks_input: true
+                fade_enter: true
+                fade_exit: true
+                transition: .Curve(motion.SWIFT.enter)
+            })
+            v.col("menu", ui.Box { w: .Fixed { pt: 152.0 }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+                let opts: Vec<AppRule> = if show_preserve {
+                    [.PreserveSession, .Maximize, .Default]
+                } else {
+                    [.Maximize, .Default]
+                }
+                for oi in 0..opts.len() {
+                    let opt = opts[oi]
+                    let is_sel = opt == rule
+                    let oid = row_id.clone()
+                    let item_st = v.style(ui.Style {
+                        bg: .Some(if is_sel { p.sidebar } else { ui.Color.clear() })
+                        hover_bg: .Some(p.hover)
+                        radius: idle_engine.gui_theme.R_INNER
+                        pad: ui.Insets.xy(8.0, 0.0)
+                        transition: .Curve(motion.INSTANT.enter)
+                    })
+                    v.stack_ix(oi, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: item_st }) { mut v =>
+                        v.on_click(GuiMsg.PickAppRule { id: oid, rule: opt })
+                        v.row("or", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.decorative()
+                            v.text("opt_l", app_rule_label(opt), v.style(ui.Style {
+                                color: .Some(p.ink)
+                                font: ui.Font.sized(12.0, if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                            }))
+                            if is_sel {
+                                v.system_symbol("chk", "checkmark", 12.0, 10.0, 2u8, .Color { color: p.ink })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Main Window Views
+// =========================================================================
+
+priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let target_w: f32 = if s.sidebar_collapsed { idle_engine.gui_theme.SIDEBAR_COLLAPSED_W } else { idle_engine.gui_theme.SIDEBAR_W }
+    let sw = v.spring("sidebar_w", target_w, motion.SWIFT)
+    let narrow = sw < 110.0
+    let sb_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        border_w: 0.0
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 12.0 }
+        clip_children: true
+    })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: sw }, h: .Fill, gap: 6.0, style: sb_st }) { mut v =>
+        // Top band aligned with Windows 11 unified 36 pt titlebar
+        v.row("sb_head", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.TITLEBAR_H - 6.0 }, align: .Center, justify: if narrow { .Center } else { .SpaceBetween }, pad: ui.Insets.xy(if narrow { 0.0 } else { 8.0 }, 0.0) }) { mut v =>
+            if !narrow {
+                v.text("brand", "Idle", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_brand() }))
+            }
+            let toggle_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(p.hover)
+                pressed_bg: .Some(p.border)
+                radius: idle_engine.gui_theme.R_CONTROL
+                transition: .Curve(motion.SWIFT.enter)
+            })
+            v.stack("sb_toggle", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, style: toggle_st }) { mut v =>
+                v.on_click(GuiMsg.ToggleSidebar)
+                v.describe_click_label(if s.sidebar_collapsed { "Expand sidebar" } else { "Collapse sidebar" })
+                v.row("ic_r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    v.system_symbol("bars", "line.3.horizontal", 15.0, 14.0, 1u8, .Color { color: p.ink_muted })
+                }
+            }
+        }
+
+        // 3 primary nav lines
+        let items: [(NavTab, str, str); 3] = [
+            (.Monitor, "Monitor", "waveform"),
+            (.Apps, "Apps", "rectangle.stack"),
+            (.Settings, "Settings", "slider.horizontal.3"),
+        ]
+        v.col("nav", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            for i in 0..3 {
+                let (tab, label, icon) = items[i]
+                let active = s.tab == tab
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if active { p.hover } else { ui.Color.clear() })
+                    hover_bg: .Some(p.hover)
+                    pressed_bg: .Some(p.border)
+                    radius: idle_engine.gui_theme.R_NAV
+                    pad: ui.Insets.xy(if narrow { 0.0 } else { 10.0 }, 0.0)
+                    transition: .Curve(motion.SWIFT.enter)
+                })
+                v.row(label, ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.NAV_ROW_H }, gap: if narrow { 0.0 } else { 10.0 }, align: .Center, justify: if narrow { .Center } else { .Start }, style: row_st }) { mut v =>
+                    v.on_click(GuiMsg.SelectTab { tab })
+                    v.system_symbol("ic", icon, 16.0, 14.0, if active { 2u8 } else { 1u8 }, .Color { color: if active { p.ink } else { p.ink_muted } })
+                    if !narrow {
+                        v.text("lb", label, v.style(ui.Style {
+                            color: .Some(if active { p.ink } else { p.ink_muted })
+                            font: ui.Font.sized(13.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                        }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_monitor(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let peak_smooth = v.spring("peak_bar", s.peak.to_f32(), motion.INSTANT).to_f64()
+
+    v.col("mon", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
+        // Header
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("tl", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.text("title", "Monitor", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_title() }))
+                status_pill(mut v, "st", s.status_label, s.status_tone)
+            }
+            v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                btn_secondary(mut v, "pause", if s.paused { "Resume" } else { "Pause" }, GuiMsg.TogglePause)
+                btn_primary(mut v, "launch", "Launch", false, GuiMsg.LaunchAll)
+            }
+        }
+
+        // Meter card
+        let card_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: idle_engine.gui_theme.R_CARD
+            pad: ui.Insets.xy(20.0, 16.0)
+        })
+        v.col("meter_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.row("m_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("in_l", "Input", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_body_med() }))
+                v.row("stats", ui.Box { w: .Hug, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                    v.row("pk", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.text("l", "Peak", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small() }))
+                        v.text("v", fmt_fixed(s.peak, 2), v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_mono() }))
+                    }
+                    v.row("th", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.text("l", "Threshold", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small() }))
+                        v.text("v", fmt_fixed(s.peak_threshold, 2), v.style(ui.Style { color: .Some(p.danger), font: idle_engine.gui_theme.font_mono() }))
+                    }
+                    v.row("cr", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.text("l", "Crest", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small() }))
+                        v.text("v", fmt_fixed(s.crest, 1), v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_mono() }))
+                    }
+                }
+            }
+            meter_bar(mut v, "bar", peak_smooth, s.peak_threshold, 8.0)
+            let t_pct = std.num.clamp(std.f64.round(s.peak_threshold * 100.0).to_i64(), 6, 94).to_f32()
+            let show_50 = std.f64.abs(s.peak_threshold - 0.5) >= 0.08
+            let show_75 = std.f64.abs(s.peak_threshold - 0.75) >= 0.08
+            let sc_cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(t_pct), ui.GridTrack.fr(100.0 - t_pct)]
+            v.stack("scale", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 } }) { mut v =>
+                v.row("ends", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("s0", "0", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                    v.text("s1", "1.0", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                }
+                v.grid("mid_t", ui.Box { w: .Fill, h: .Fill, align: .Center }, sc_cols) { mut v =>
+                    v.spacer("ml", .Fill, .Fill)
+                    v.row("mr", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        v.text("st", fmt_fixed(s.peak_threshold, 2), v.style(ui.Style { color: .Some(p.danger), font: idle_engine.gui_theme.font_mono() }))
+                    }
+                }
+                if show_50 {
+                    v.row("r50", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                        v.text("s5", "0.5", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                    }
+                }
+                if show_75 {
+                    let g75: [ui.GridTrack; 2] = [ui.GridTrack.fr(75.0), ui.GridTrack.fr(25.0)]
+                    v.grid("r75", ui.Box { w: .Fill, h: .Fill, align: .Center }, g75) { mut v =>
+                        v.spacer("l75", .Fill, .Fill)
+                        v.text("s7", "0.75", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                    }
+                }
+            }
+        }
+
+        // Split lower columns
+        v.row("cols", ui.Box { w: .Fill, h: .Hug, gap: 36.0, align: .Start }) { mut v =>
+            // Events column
+            v.col("ev_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("eh", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("et", "Events", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_section() }))
+                    let clr_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(p.hover)
+                        radius: idle_engine.gui_theme.R_INNER
+                        pad: ui.Insets.xy(6.0, 2.0)
+                    })
+                    let clr_t = v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small() })
+                    pill_btn(mut v, "clr", "Clear", .Hug, 22.0, clr_st, clr_t, GuiMsg.ClearEvents)
+                }
+                v.rect("ediv", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+                if s.events.is_empty() {
+                    v.row("empty", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.ROW_H }, align: .Center }) { mut v =>
+                        v.text("em", "No recent events", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small() }))
+                    }
+                } else {
+                    let count = std.num.min(s.events.len(), 8u64)
+                    for i in 0..count {
+                        let ev = s.events[i]
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.row("er", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.ROW_H }, gap: 16.0, align: .Center }) { mut v =>
+                                v.text("tm", ev.time, v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                                v.text("tx", ev.text, v.style(ui.Style { color: .Some(event_text_color(p, ev.tone)), font: idle_engine.gui_theme.font_body() }))
+                            }
+                            if i + 1 < count {
+                                v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right Apps column (wide enough so labels never crowd)
+            v.col("ap_col", ui.Box { w: .Fixed { pt: 244.0 }, h: .Hug }) { mut v =>
+                let enabled_total: u64 = 0
+                let open_total: u64 = 0
+                for i in 0..s.committed_apps.len() {
+                    if s.committed_apps[i].enabled {
+                        enabled_total += 1
+                        if s.committed_apps[i].running { open_total += 1 }
+                    }
+                }
+                v.row("ah", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("at", "Apps", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_section() }))
+                    v.text("ac", "$open_total/$enabled_total", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                }
+                v.rect("adiv", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+                let shown: u64 = 0
+                for i in 0..s.committed_apps.len() {
+                    let a = s.committed_apps[i]
+                    if !a.enabled { continue }
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        if shown > 0 {
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+                        }
+                        v.row("ar", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.ROW_H }, gap: 14.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("nm", a.name, v.style(ui.Style {
+                                color: .Some(if a.running { p.ink } else { p.ink_muted })
+                                font: ui.Font.sized(13.0, if a.running { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                            }))
+                            v.text("st", if a.running { "Open" } else { "Closed" }, v.style(ui.Style {
+                                color: .Some(if a.running { p.live } else { p.ink_subtle })
+                                font: idle_engine.gui_theme.font_small()
+                            }))
+                        }
+                    }
+                    shown += 1
+                }
+                if shown == 0 {
+                    v.row("empty", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.ROW_H }, align: .Center }) { mut v =>
+                        v.text("em", "No enabled apps", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small() }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_apps(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let query = std.text.ascii_lower_str(s.search_query.trim())
+
+    v.col("apps", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+        v.text("title", "Apps", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_title() }))
+
+        // Toolbar: clean single-border search box (zero blue X, zero double ring) + filter tabs
+        v.row("toolbar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 12.0 }) { mut v =>
+            let sbox_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border_w: 1.0
+                border: .Some(p.border)
+                hover_border: .Some(p.border_strong)
+                pressed_border: .Some(p.ink)
+                radius: idle_engine.gui_theme.R_CONTROL
+                pad: ui.Insets.xy(10.0, 0.0)
+                transition: .Curve(motion.INSTANT.enter)
+            })
+            v.row("search_box", ui.Box { w: .Fixed { pt: 248.0 }, h: .Fixed { pt: idle_engine.gui_theme.SEARCH_H }, gap: 8.0, align: .Center, style: sbox_st }) { mut v =>
+                v.system_symbol("s_ic", "magnifyingglass", 14.0, 12.0, 1u8, .Color { color: p.ink_subtle })
+                let inp_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    border_w: 0.0
+                    color: .Some(p.ink)
+                    font: idle_engine.gui_theme.font_small()
+                    pad: ui.Insets.zero()
+                })
+                v.field("search_in", "Search", s.search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: inp_st }, |move next| GuiMsg.SearchChanged { text: move next })
+                if !s.search_query.is_empty() {
+                    let clr_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(p.hover)
+                        radius: idle_engine.gui_theme.R_INNER
+                    })
+                    v.stack("clr_s", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: clr_st }) { mut v =>
+                        v.on_click(GuiMsg.ClearSearch)
+                        v.describe_click_label("Clear search")
+                        v.row("cr", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.decorative()
+                            v.system_symbol("x", "xmark", 11.0, 9.0, 1u8, .Color { color: p.ink_subtle })
+                        }
+                    }
+                }
+            }
+
+            v.row("filters", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                let fitems: [(AppsFilter, str); 3] = [
+                    (.All, "All"),
+                    (.Enabled, "Enabled"),
+                    (.WebApps, "Web apps"),
+                ]
+                for i in 0..3 {
+                    let (f, lbl) = fitems[i]
+                    let active = s.apps_filter == f
+                    let ft_st = v.style(ui.Style {
+                        bg: .Some(if active { p.hover } else { ui.Color.clear() })
+                        hover_bg: .Some(p.hover)
+                        border_w: if active { 1.0 } else { 0.0 }
+                        border: .Some(p.border)
+                        radius: idle_engine.gui_theme.R_CONTROL
+                        pad: ui.Insets.xy(10.0, 0.0)
+                        transition: .Curve(motion.SWIFT.enter)
+                    })
+                    let ft_t = v.style(ui.Style {
+                        color: .Some(if active { p.ink } else { p.ink_muted })
+                        hover_color: .Some(p.ink)
+                        font: ui.Font.sized(12.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                    })
+                    pill_btn(mut v, lbl, lbl, .Hug, 26.0, ft_st, ft_t, GuiMsg.SetFilter { filter: f })
+                }
+            }
+        }
+
+        // Table card
+        let tbl_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: idle_engine.gui_theme.R_CARD
+        })
+        let tcols: [ui.GridTrack; 5] = [
+            ui.GridTrack.fixed(40.0),
+            ui.GridTrack.fr(1.0),
+            ui.GridTrack.fixed(96.0),
+            ui.GridTrack.fixed(156.0),
+            ui.GridTrack.fixed(76.0),
+        ]
+        v.col("tbl", ui.Box { w: .Fill, h: .Hug, style: tbl_st }) { mut v =>
+            v.grid("thead", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center }, tcols) { mut v =>
+                v.spacer("c0", .Fill, .Fill)
+                v.row("c1r", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.text("c1", "App", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small_med() }))
+                }
+                v.row("c2r", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.text("c2", "Type", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small_med() }))
+                }
+                v.row("c3r", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.text("c3", "Rule", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small_med() }))
+                }
+                v.row("c4r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                    v.text("c4", "Status", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small_med() }))
+                }
+            }
+            v.rect("hdiv", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+
+            let shown_rows: u64 = 0
+            for i in 0..s.draft_apps.len() {
+                let row = s.draft_apps[i]
+                if s.apps_filter is .Enabled && !row.enabled { continue }
+                if s.apps_filter is .WebApps && !row.is_pwa && !(row.app_type is .Url) { continue }
+                if !query.is_empty() {
+                    let hay = std.text.ascii_lower_str("${row.name} ${row.target}")
+                    if !hay.contains(query) { continue }
+                }
+
+                let base_opt = find_committed(s, row.id)
+                let pending = match base_opt {
+                    .None => true,
+                    .Some(b) => is_row_modified(row, b),
+                }
+                let r_bg = if pending { p.warning_soft } else { ui.Color.clear() }
+                let row_st = v.style(ui.Style { bg: .Some(r_bg), pad: ui.Insets.xy(14.0, 0.0) })
+                let rid_chk = row.id.clone()
+                let rid_rm = row.id.clone()
+                let rid_rule = row.id.clone()
+                let is_open = s.open_rule_id == row.id
+
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    if shown_rows > 0 {
+                        v.rect("rsep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+                    }
+                    v.grid("gr", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.ROW_H }, style: row_st, align: .Center }, tcols) { mut v =>
+                        // Checkbox
+                        let cb_bg = if row.enabled { (if pending { p.warning } else { p.ink }) } else { p.surface }
+                        let cb_st = v.style(ui.Style {
+                            bg: .Some(cb_bg)
+                            border_w: if row.enabled { 0.0 } else { 1.0 }
+                            border: .Some(p.border_strong)
+                            radius: idle_engine.gui_theme.R_INNER
+                            transition: .Curve(motion.INSTANT.enter)
+                        })
+                        v.row("chk_c", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                            v.stack("cb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: cb_st }) { mut v =>
+                                v.on_click(GuiMsg.ToggleAppEnabled { id: rid_chk })
+                                v.describe_switch(row.enabled)
+                                if row.enabled {
+                                    v.row("cm", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.decorative()
+                                        v.system_symbol("ck", "checkmark", 11.0, 9.0, 2u8, .Color { color: p.accent_fg })
+                                    }
+                                }
+                            }
+                        }
+
+                        // Name + subtle remove X
+                        v.row("nm_c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                            v.text("nm", row.name, v.style(ui.Style {
+                                color: .Some(if row.enabled { p.ink } else { p.ink_muted })
+                                font: ui.Font.sized(13.0, if row.enabled { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                            }))
+                            let rm_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.clear())
+                                hover_bg: .Some(p.danger_soft)
+                                radius: idle_engine.gui_theme.R_INNER
+                                opacity: 0.55
+                                hover_opacity: .Some(1.0)
+                            })
+                            v.stack("rm", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: rm_st }) { mut v =>
+                                v.on_click(GuiMsg.RemoveApp { id: rid_rm })
+                                v.describe_click_label("Remove app")
+                                v.row("xr", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.decorative()
+                                    v.system_symbol("x", "xmark", 10.0, 8.0, 1u8, .Color { color: p.ink_subtle })
+                                }
+                            }
+                        }
+
+                        // Type
+                        let type_lbl = if row.is_pwa || row.app_type is .Url {
+                            "Web app"
+                        } else if row.app_type is .Command {
+                            "Command"
+                        } else {
+                            "Desktop"
+                        }
+                        v.row("tp_r", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                            v.text("tp", type_lbl, v.style(ui.Style {
+                                color: .Some(if row.enabled { p.ink_muted } else { p.ink_subtle })
+                                font: idle_engine.gui_theme.font_small()
+                            }))
+                        }
+
+                        // Expandable Rule dropdown
+                        v.row("rl_r", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                            rule_row_trigger_and_menu(
+                                mut v,
+                                rid_rule,
+                                app_row_rule(row),
+                                row.preserve_session || idle_engine.config.is_zed_exe(row.target),
+                                is_open,
+                            )
+                        }
+
+                        // Status
+                        let st_lbl = if pending { "Pending" }
+                            else if !row.enabled { "Off" }
+                            else if row.running { "Open" }
+                            else { "Closed" }
+                        let st_col = if pending { p.warning }
+                            else if row.enabled && row.running { p.live }
+                            else { p.ink_subtle }
+                        v.row("st_r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                            v.text("st", st_lbl, v.style(ui.Style {
+                                color: .Some(st_col)
+                                font: idle_engine.gui_theme.font_small()
+                            }))
+                        }
+                    }
+                }
+                shown_rows += 1
+            }
+
+            if shown_rows == 0 {
+                v.row("empty", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.ROW_H }, pad: ui.Insets.xy(14.0, 0.0), align: .Center }) { mut v =>
+                    v.text("em", if s.draft_apps.is_empty() { "No apps configured" } else { "No matching apps" }, v.style(ui.Style {
+                        color: .Some(p.ink_subtle)
+                        font: idle_engine.gui_theme.font_small()
+                    }))
+                }
+            }
+        }
+
+        // Scan and Add AFTER table
+        v.row("post_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, align: .Center }) { mut v =>
+            btn_secondary(mut v, "scan", "Scan", GuiMsg.ScanApps)
+            btn_secondary(mut v, "add", "Add", GuiMsg.OpenAddForm)
+        }
+
+        // Inline Add form (no modal)
+        if s.add_form_open {
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: idle_engine.gui_theme.R_CARD
+                pad: ui.Insets.xy(14.0, 12.0)
+                fade_enter: true
+                transition: .Curve(motion.SWIFT.enter)
+            })
+            let field_st = v.style(ui.Style {
+                bg: .Some(p.bg)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                pressed_border: .Some(p.ink)
+                radius: idle_engine.gui_theme.R_CONTROL
+                pad: ui.Insets.xy(10.0, 5.0)
+                color: .Some(p.ink)
+                font: idle_engine.gui_theme.font_small()
+            })
+            v.row("add_panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: panel_st }) { mut v =>
+                v.field("aname", "App name", s.add_name, ui.FieldSpec { w: .Fixed { pt: 168.0 }, h: .Fixed { pt: 30.0 }, style: field_st }, |move next| GuiMsg.AddNameChanged { text: move next })
+                v.field("atarget", "Executable path or https://...", s.add_target, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }, |move next| GuiMsg.AddTargetChanged { text: move next })
+                btn_sm_primary(mut v, "add_ok", "Add", GuiMsg.CommitAddApp)
+                btn_sm_secondary(mut v, "add_cx", "Cancel", GuiMsg.CancelAddForm)
+            }
+        }
+
+        // Dirty Save bar
+        let dirty = count_dirty(s)
+        if dirty > 0 {
+            let bar_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: idle_engine.gui_theme.R_CARD
+                pad: ui.Insets.xy(14.0, 8.0)
+                fade_enter: true
+                transition: .Curve(motion.SWIFT.enter)
+            })
+            let word = if dirty == 1 { "change" } else { "changes" }
+            v.row("save_bar", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+                v.row("dl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(p.warning), corners: .Capsule }) })
+                    v.text("dt", "$dirty unsaved $word", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_body_med() }))
+                }
+                v.row("da", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    btn_sm_secondary(mut v, "disc", "Discard", GuiMsg.DiscardApps)
+                    btn_sm_primary(mut v, "save", "Save", GuiMsg.SaveApps)
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_card(mut v: ui.View<GuiMsg>, key: str, label: str, body: |mut ui.View<GuiMsg>| -> ()) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let c_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: idle_engine.gui_theme.R_CARD
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.text("gl", label, v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small_med() }))
+        v.col("card", ui.Box { w: .Fill, h: .Hug, style: c_st }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+priv fn settings_row(mut v: ui.View<GuiMsg>, key: str, label: str, divider: bool, control: |mut ui.View<GuiMsg>| -> ()) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        if divider {
+            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+        }
+        v.row("r", ui.Box { w: .Fill, h: .Fixed { pt: idle_engine.gui_theme.SETTING_ROW_H }, pad: ui.Insets.xy(16.0, 0.0), align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.text("lbl", label, v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_body() }))
+            control(mut v)
+        }
+    }
+}
+
+priv fn draw_settings(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let mono_field_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        hover_border: .Some(p.border)
+        pressed_border: .Some(p.ink)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        color: .Some(p.ink)
+        font: idle_engine.gui_theme.font_mono()
+    })
+
+    v.col("settings", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Settings", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_title() }))
+            btn_primary(mut v, "cal", if s.calibrating { "Calibrating..." } else { "Calibrate" }, s.calibrating, GuiMsg.Calibrate)
+        }
+
+        // Detection
+        settings_card(mut v, "g_det", "Detection") { mut v =>
+            settings_row(mut v, "mode", "Trigger mode", false) { mut v =>
+                let sel: u64 = match s.trigger_mode { .Hybrid => 0, .VoiceOnly => 1, .ClapOnly => 2 }
+                let lbls: [str; 3] = ["Hybrid", "Voice", "Clap"]
+                zinc_segments(mut v, "mode_seg", lbls, sel, 198.0, |i| {
+                    let m: idle_engine.state.TriggerMode = if i == 1 { .VoiceOnly } else if i == 2 { .ClapOnly } else { .Hybrid }
+                    GuiMsg.SetMode { mode: m }
+                })
+            }
+            settings_row(mut v, "pat", "Clap pattern", true) { mut v =>
+                let sel: u64 = match s.pattern { .DoubleClap => 0, .SingleClap => 1 }
+                let lbls: [str; 2] = ["Double", "Single"]
+                zinc_segments(mut v, "pat_seg", lbls, sel, 136.0, |i| {
+                    let pt: idle_engine.state.ClapPattern = if i == 1 { .SingleClap } else { .DoubleClap }
+                    GuiMsg.SetPattern { pattern: pt }
+                })
+            }
+            settings_row(mut v, "kws", "Keywords", true) { mut v =>
+                v.row("kw_wrap", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    for i in 0..s.keywords.len() {
+                        let kw = s.keywords[i]
+                        let kw_rm = kw.clone()
+                        let chip_st = v.style(ui.Style {
+                            bg: .Some(p.sidebar)
+                            radius: 5.0
+                            pad: ui.Insets { left: 8.0, top: 3.0, right: 5.0, bottom: 3.0 }
+                        })
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: chip_st }) { mut v =>
+                            v.text("k", kw, v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_mono() }))
+                            v.stack("rm", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } }) { mut v =>
+                                v.on_click(GuiMsg.RemoveKeyword { kw: kw_rm })
+                                v.row("xr", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.decorative()
+                                    v.system_symbol("x", "xmark", 10.0, 8.0, 1u8, .Color { color: p.ink_subtle })
+                                }
+                            }
+                        }
+                    }
+                    if s.adding_keyword {
+                        v.field("kw_in", "keyword", s.keyword_draft, ui.FieldSpec { w: .Fixed { pt: 108.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.KeywordDraftChanged { text: move next })
+                        btn_sm_primary(mut v, "kw_ok", "Add", GuiMsg.CommitKeyword)
+                        btn_sm_secondary(mut v, "kw_cx", "Cancel", GuiMsg.CancelAddKeyword)
+                    } else {
+                        v.button_styled("kw_add", "+ Add", v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(p.sidebar)
+                            color: .Some(p.ink_muted)
+                            hover_color: .Some(p.ink)
+                            font: idle_engine.gui_theme.font_small_med()
+                            radius: 5.0
+                            pad: ui.Insets.xy(6.0, 3.0)
+                        }), GuiMsg.OpenAddKeyword)
+                    }
+                }
+            }
+        }
+
+        // Dictation
+        settings_card(mut v, "g_dict", "Dictation") { mut v =>
+            settings_row(mut v, "d_en", "Voice dictation", false) { mut v =>
+                zinc_switch(mut v, "d_sw", s.dict_enabled, GuiMsg.ToggleDictation)
+            }
+            settings_row(mut v, "d_wake", "Wake phrase", true) { mut v =>
+                v.field("d_wk", "listen up", s.dict_wake_phrase, ui.FieldSpec { w: .Fixed { pt: 148.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.WakePhraseChanged { text: move next })
+            }
+            settings_row(mut v, "d_eng", "Engine", true) { mut v =>
+                let sel: u64 = if s.dict_engine == "BUILTIN" { 1 } else { 0 }
+                let lbls: [str; 2] = ["Hex", "Built-in"]
+                zinc_segments(mut v, "eng_seg", lbls, sel, 148.0, |i| {
+                    GuiMsg.SetDictEngine { engine: if i == 1 { "BUILTIN" } else { "HEX" } }
+                })
+            }
+            settings_row(mut v, "d_out", "Output", true) { mut v =>
+                v.text("o_val", "Paste at cursor", v.style(ui.Style { color: .Some(p.ink_muted), font: idle_engine.gui_theme.font_small() }))
+            }
+            settings_row(mut v, "d_hk", "Hex hotkey", true) { mut v =>
+                v.row("hk_g", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("hx_st", if s.hex_installed { "Installed" } else { "Not installed" }, v.style(ui.Style {
+                        color: .Some(if s.hex_installed { p.live } else { p.ink_subtle })
+                        font: idle_engine.gui_theme.font_small()
+                    }))
+                    if !s.hex_installed {
+                        v.button_styled("hx_dl", "Install Hex", v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(p.sidebar)
+                            color: .Some(p.ink_muted)
+                            hover_color: .Some(p.ink)
+                            font: idle_engine.gui_theme.font_small_med()
+                            radius: idle_engine.gui_theme.R_INNER
+                            pad: ui.Insets.xy(6.0, 3.0)
+                        }), GuiMsg.OpenHexUrl)
+                    }
+                    v.field("hk_in", "Ctrl+Alt+Space", s.dict_hotkey, ui.FieldSpec { w: .Fixed { pt: 148.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.HotkeyChanged { text: move next })
+                }
+            }
+        }
+
+        // Audio
+        settings_card(mut v, "g_aud", "Audio") { mut v =>
+            settings_row(mut v, "a_dev", "Input device", false) { mut v =>
+                let sel_name = "Default"
+                if s.device_index is .Some(di) {
+                    for k in 0..s.devices.len() {
+                        if s.devices[k].index == di {
+                            sel_name = s.devices[k].name.clone()
+                            break
+                        }
+                    }
+                }
+                v.col("dev_wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 4.0 }) { mut v =>
+                    let trig_st = v.style(ui.Style {
+                        bg: .Some(p.bg)
+                        border_w: 1.0
+                        border: .Some(if s.device_menu_open { p.ink } else { p.border_strong })
+                        radius: idle_engine.gui_theme.R_CONTROL
+                        pad: ui.Insets.xy(10.0, 0.0)
+                    })
+                    v.row("d_trig", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: trig_st }) { mut v =>
+                        v.on_click(GuiMsg.ToggleDeviceMenu)
+                        v.text("dn", sel_name, v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_small() }))
+                        v.system_symbol("chev", if s.device_menu_open { "chevron.up" } else { "chevron.down" }, 12.0, 10.0, 1u8, .Color { color: p.ink_muted })
+                    }
+                    if s.device_menu_open {
+                        let m_st = v.style(ui.Style {
+                            bg: .Some(p.surface)
+                            border_w: 1.0
+                            border: .Some(p.border_strong)
+                            radius: idle_engine.gui_theme.R_CONTROL
+                            pad: ui.Insets.all(4.0)
+                            shadow_blur: 12.0
+                            shadow_dy: 4.0
+                            shadow_alpha: 0.14
+                            overlay: true
+                            blocks_input: true
+                            fade_enter: true
+                            transition: .Curve(motion.SWIFT.enter)
+                        })
+                        v.col("d_menu", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: m_st }) { mut v =>
+                            let def_sel = s.device_index is .None
+                            v.row("d_def", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: v.style(ui.Style {
+                                bg: .Some(if def_sel { p.sidebar } else { ui.Color.clear() })
+                                hover_bg: .Some(p.hover)
+                                radius: idle_engine.gui_theme.R_INNER
+                                pad: ui.Insets.xy(8.0, 0.0)
+                            }), align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.on_click(GuiMsg.PickDevice { dev: .None })
+                                v.text("l", "Default", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_small() }))
+                                if def_sel { v.system_symbol("ck", "checkmark", 12.0, 10.0, 2u8, .Color { color: p.ink }) }
+                            }
+                            for di in 0..s.devices.len() {
+                                let d = s.devices[di]
+                                let is_sel = match s.device_index { .Some(cur) => cur == d.index, .None => false }
+                                v.row_ix(di, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: v.style(ui.Style {
+                                    bg: .Some(if is_sel { p.sidebar } else { ui.Color.clear() })
+                                    hover_bg: .Some(p.hover)
+                                    radius: idle_engine.gui_theme.R_INNER
+                                    pad: ui.Insets.xy(8.0, 0.0)
+                                }), align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.on_click(GuiMsg.PickDevice { dev: .Some(d.index) })
+                                    v.text("l", d.name, v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_small() }))
+                                    if is_sel { v.system_symbol("ck", "checkmark", 12.0, 10.0, 2u8, .Color { color: p.ink }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            settings_row(mut v, "a_pk", "Peak threshold", true) { mut v =>
+                v.row("pk_g", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    ui.kit.slider(
+                        mut v, "pk_sl", "Peak threshold",
+                        s.peak_threshold.to_f32(),
+                        ui.kit.SliderSpec { min: 0.02, max: 0.60, step: 0.01, width: 156.0 },
+                        .Light,
+                        |val| GuiMsg.SetPeakThreshold { val },
+                    )
+                    v.text("pk_v", fmt_fixed(s.peak_threshold, 2), v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_mono() }))
+                }
+            }
+            settings_row(mut v, "a_cr", "Crest ratio", true) { mut v =>
+                v.row("cr_g", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    ui.kit.slider(
+                        mut v, "cr_sl", "Crest ratio",
+                        s.crest_threshold.to_f32(),
+                        ui.kit.SliderSpec { min: 1.5, max: 6.0, step: 0.1, width: 156.0 },
+                        .Light,
+                        |val| GuiMsg.SetCrestThreshold { val },
+                    )
+                    v.text("cr_v", fmt_fixed(s.crest_threshold, 1), v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_mono() }))
+                }
+            }
+            settings_row(mut v, "a_cd", "Cooldown", true) { mut v =>
+                v.row("cd_g", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.field("cd_in", "2500", s.cooldown_draft, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 26.0 }, style: mono_field_st }, |move next| GuiMsg.CooldownDraftChanged { text: move next })
+                    v.text("ms", "ms", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                }
+            }
+        }
+
+        // System
+        settings_card(mut v, "g_sys", "System") { mut v =>
+            settings_row(mut v, "s_auto", "Start at logon", false) { mut v =>
+                zinc_switch(mut v, "auto_sw", s.autostart, GuiMsg.ToggleAutostart)
+            }
+            settings_row(mut v, "s_cli", "Terminal commands", true) { mut v =>
+                v.row("cl_g", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("cl_st", if s.cli_installed { "Installed" } else { "Not installed" }, v.style(ui.Style {
+                        color: .Some(if s.cli_installed { p.live } else { p.ink_subtle })
+                        font: idle_engine.gui_theme.font_small()
+                    }))
+                    btn_sm_secondary(mut v, "cl_btn", if s.cli_installed { "Reinstall" } else { "Install" }, GuiMsg.ReinstallCli)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_main(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.on_key(.Escape, ui.Mods {}, GuiMsg.ClosePopovers)
+        draw_sidebar(s, mut v)
+        v.rect("sb_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Reserved 36 pt band for native Windows 11 unified titlebar & 46x32 caption buttons
+            v.spacer("title_band", .Fill, .Fixed { pt: idle_engine.gui_theme.TITLEBAR_H })
+            v.scroll("scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: idle_engine.gui_theme.PAGE_PAD_X, top: 8.0, right: idle_engine.gui_theme.PAGE_PAD_X, bottom: idle_engine.gui_theme.PAGE_PAD_BOTTOM } }) { mut v =>
+                match s.tab {
+                    .Monitor => draw_monitor(s, mut v),
+                    .Apps => draw_apps(s, mut v),
+                    .Settings => draw_settings(s, mut v),
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tray(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let p = idle_engine.gui_theme.Palette.zinc_light()
+    let shell_st = v.style(ui.Style { bg: .Some(p.surface) })
+    v.col("tray", ui.Box { w: .Fill, h: .Fill, style: shell_st }) { mut v =>
+        v.on_key(.Escape, ui.Mods {}, GuiMsg.CloseTray)
+
+        // Header
+        v.row("t_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("tb", "Idle", v.style(ui.Style { color: .Some(p.ink), font: idle_engine.gui_theme.font_section() }))
+            status_pill(mut v, "ts", s.status_label, s.status_tone)
+        }
+        v.rect("d1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+
+        // Meter + mode
+        v.col("t_mid", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.col("tm", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.row("tmt", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    v.text("l", "Input", v.style(ui.Style { color: .Some(p.ink_muted), font: idle_engine.gui_theme.font_small() }))
+                    v.text("r", "${fmt_fixed(s.peak, 2)} / ${fmt_fixed(s.peak_threshold, 2)}", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_mono() }))
+                }
+                meter_bar(mut v, "t_bar", s.peak, s.peak_threshold, 6.0)
+            }
+            let sel: u64 = match s.trigger_mode { .Hybrid => 0, .VoiceOnly => 1, .ClapOnly => 2 }
+            let lbls: [str; 3] = ["Hybrid", "Voice", "Clap"]
+            zinc_segments(mut v, "t_mode", lbls, sel, idle_engine.gui_theme.TRAY_W - 28.0, |i| {
+                let m: idle_engine.state.TriggerMode = if i == 1 { .VoiceOnly } else if i == 2 { .ClapOnly } else { .Hybrid }
+                GuiMsg.SetMode { mode: m }
+            })
+        }
+        v.rect("d2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+
+        // Apps list
+        v.scroll("t_apps", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+            let shown: u64 = 0
+            for i in 0..s.committed_apps.len() {
+                let a = s.committed_apps[i]
+                if !a.enabled { continue }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("n", a.name, v.style(ui.Style {
+                        color: .Some(if a.running { p.ink } else { p.ink_muted })
+                        font: idle_engine.gui_theme.font_small()
+                    }))
+                    v.text("s", if a.running { "Open" } else { "Closed" }, v.style(ui.Style {
+                        color: .Some(if a.running { p.live } else { p.ink_subtle })
+                        font: idle_engine.gui_theme.font_small()
+                    }))
+                }
+                shown += 1
+            }
+            if shown == 0 {
+                v.text("em", "No enabled apps", v.style(ui.Style { color: .Some(p.ink_subtle), font: idle_engine.gui_theme.font_small() }))
+            }
+        }
+
+        // Footer
+        v.col("t_foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 12.0 } }) { mut v =>
+            let launch_st = v.style(ui.Style {
+                bg: .Some(p.ink)
+                hover_bg: .Some(p.accent_hover)
+                radius: idle_engine.gui_theme.R_CONTROL
+            })
+            let launch_t = v.style(ui.Style { color: .Some(p.accent_fg), font: idle_engine.gui_theme.font_body_med() })
+            pill_btn(mut v, "t_launch", "Launch", .Fill, idle_engine.gui_theme.BTN_H, launch_st, launch_t, GuiMsg.LaunchAll)
+            v.rect("d3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+            v.row("links", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                let lnk_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(p.hover)
+                    color: .Some(p.ink_muted)
+                    hover_color: .Some(p.ink)
+                    radius: idle_engine.gui_theme.R_INNER
+                    pad: ui.Insets.xy(4.0, 2.0)
+                    font: idle_engine.gui_theme.font_small()
+                })
+                let quit_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(p.danger_soft)
+                    color: .Some(p.danger)
+                    radius: idle_engine.gui_theme.R_INNER
+                    pad: ui.Insets.xy(4.0, 2.0)
+                    font: idle_engine.gui_theme.font_small()
+                })
+                v.row("ll", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.button_styled("tp", if s.paused { "Resume" } else { "Pause" }, lnk_st, GuiMsg.TogglePause)
+                    v.button_styled("to", "Open", lnk_st, GuiMsg.OpenMainFromTray)
+                    v.button_styled("td", "Dictate", lnk_st, GuiMsg.TriggerDictate)
+                }
+                v.button_styled("tq", "Quit", quit_st, GuiMsg.QuitApp)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Native Engine Host (`GuiApp`)
+// =========================================================================
+
+pub struct GuiApp {
+    pub config: idle_engine.config.IdleConfig
+    pub detector: idle_engine.detector.AudioDetector
+    pub executor: idle_engine.executor.LaunchExecutor
+    pub voice: idle_engine.voice.VoiceEngine
+    pub bus: idle_engine.events.EventBus
+    priv discovered: Vec<idle_engine.discovery.DiscoveredApp> = []
+    priv paused_by_user: bool = false
+    priv dictating_until_ms: u64 = 0
+    priv calibrating: bool = false
+    priv last_meta_ms: u64 = 0
+    priv last_sync_ms: u64 = 0
+    priv current_peak: f64 = 0.0
+    priv current_crest: f64 = 1.0
+    priv running: bool = true
+    priv close_tray_req: bool = false
+    priv state: GuiState = GuiState {}
+}
+
+pub fn GuiApp.new(
+    move config: idle_engine.config.IdleConfig,
+    move detector: idle_engine.detector.AudioDetector,
+    move executor: idle_engine.executor.LaunchExecutor,
+    move voice: idle_engine.voice.VoiceEngine,
+    move bus: idle_engine.events.EventBus,
+) -> GuiApp {
+    GuiApp {
+        config: move config,
+        detector: move detector,
+        executor: move executor,
+        voice: move voice,
+        bus: move bus,
+    }
+}
+
+priv fn add_event(mut app: GuiApp, text: str, tone: u8 = 0) needs { idle_engine.win32.Win32 } {
+    let entry = EventItem {
+        time: idle_engine.win32.local_hhmmss(),
+        text: text.clone(),
+        tone,
+    }
+    let next: Vec<EventItem> = [move entry]
+    let limit = std.num.min(app.state.events.len(), 39u64)
+    for i in 0..limit {
+        next.push(app.state.events[i].clone())
+    }
+    app.state.events = move next
+    app.state.dirty_model = true
+}
+
+priv fn refresh_meta(mut app: GuiApp) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    app.state.hex_installed = idle_engine.dictation.find_hex_exe(app.config.dictation.hex_path) is .Some(_)
+    app.state.autostart = idle_engine.autostart.is_autostart_enabled()
+    app.state.cli_installed = idle_engine.cli_installer.is_cli_installed()
+    let list: Vec<DeviceItem> = []
+    let count = idle_engine.win32.Win32.audio_in_count()
+    for i in 0..count {
+        let name = idle_engine.win32.audio_device_name(i) ?? "Device $i"
+        list.push(DeviceItem { index: i, name: name })
+    }
+    app.state.devices = move list
+    app.state.reduce_motion = idle_engine.win32.Win32.ui_reduce_motion() != 0
+    app.last_meta_ms = idle_engine.win32.Win32.now_ms()
+}
+
+priv fn rebuild_apps_rows(mut app: GuiApp) -> Vec<AppRow> needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let out: Vec<AppRow> = []
+    let seen: Vec<str> = []
+    for i in 0..app.config.apps.len() {
+        let a = app.config.apps[i]
+        let key = "${std.text.ascii_lower_str(a.name)}::${std.text.ascii_lower_str(a.target)}"
+        seen.push(key)
+        let running = if a.enabled { app.executor.is_app_running(a) } else { false }
+        let is_pwa = (a.app_type is .Url)
+            || idle_engine.discovery.extract_pwa_app_id(a.args.view_of()) is .Some(_)
+            || !idle_engine.discovery.extract_pwa_url(a.args.view_of()).is_empty()
+        out.push(AppRow {
+            id: "cfg_$i",
+            name: a.name.clone(),
+            target: a.target.clone(),
+            app_type: a.app_type,
+            args: a.args.clone(),
+            enabled: a.enabled,
+            running: running,
+            is_pwa: is_pwa,
+            preserve_session: idle_engine.config.is_zed_exe(a.target),
+            delay_ms: a.delay_ms,
+            process_match: a.process_match.clone(),
+            working_directory: a.working_directory.clone(),
+            maximize: a.maximize,
+        })
+    }
+    for i in 0..app.discovered.len() {
+        let d = app.discovered[i]
+        let key = "${std.text.ascii_lower_str(d.name)}::${std.text.ascii_lower_str(d.target)}"
+        if seen.contains(key) { continue }
+        seen.push(key)
+        out.push(AppRow {
+            id: "disc_$i",
+            name: d.name.clone(),
+            target: d.target.clone(),
+            app_type: d.app_type,
+            args: d.args.clone(),
+            enabled: false,
+            running: false,
+            is_pwa: d.is_pwa,
+            preserve_session: idle_engine.config.is_zed_exe(d.target),
+            delay_ms: 250,
+            process_match: idle_engine.discovery.resolve_process_match(d.target, d.args.view_of()),
+            working_directory: d.working_dir.clone(),
+            maximize: true,
+        })
+    }
+    out
+}
+
+priv fn sync_model(mut app: GuiApp, force_apps: bool) needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    let now = idle_engine.win32.Win32.now_ms()
+    let dict_active = app.dictating_until_ms > now
+    app.state.dictating = dict_active
+    app.state.paused = app.paused_by_user
+    app.state.calibrating = app.calibrating
+    app.state.mic_available = app.detector.status.input_device_index is .Some(_)
+    app.state.peak = app.current_peak
+    app.state.crest = app.current_crest
+    app.state.peak_threshold = app.detector.status.peak_threshold
+    app.state.crest_threshold = app.detector.status.crest_threshold
+    app.state.trigger_mode = app.detector.status.trigger_mode
+    app.state.pattern = app.config.audio.pattern
+    app.state.keywords = app.config.keywords.keywords.clone()
+    app.state.dict_enabled = app.config.dictation.enabled
+    app.state.dict_engine = app.config.dictation.engine.clone()
+    app.state.device_index = app.config.audio.device_index
+    app.state.cooldown_ms = app.config.audio.cooldown_ms
+
+    let (lbl, tone): (str, u8) = if dict_active {
+        ("Dictating", 4)
+    } else if app.calibrating {
+        ("Calibrating", 2)
+    } else if app.paused_by_user {
+        ("Paused", 5)
+    } else if !app.state.mic_available && !(app.detector.status.state is .Listening) {
+        ("No microphone", 3)
+    } else {
+        match app.detector.status.state {
+            .Listening => ("Listening", 1),
+            .Paused => ("Paused", 5),
+            .ClapPending => ("Clap pending", 2),
+            .Launching => ("Launching", 4),
+            .Cooldown => ("Cooldown", 2),
+            _ => ("Idle", 0),
+        }
+    }
+    app.state.status_label = lbl
+    app.state.status_tone = tone
+
+    let tray_mode: i32 = if dict_active { 3 }
+        else if app.paused_by_user { 1 }
+        else if !app.state.mic_available { 2 }
+        else { 0 }
+    idle_engine.win32.Win32.tray_set_status(tray_mode)
+
+    if force_apps {
+        let rows = rebuild_apps_rows(mut app)
+        let dirty = count_dirty(app.state) > 0
+        if !dirty {
+            app.state.committed_apps = clone_rows(rows.view_of())
+            app.state.draft_apps = move rows
+        } else {
+            app.state.committed_apps = move rows
+        }
+    }
+    app.last_sync_ms = now
+}
+
+priv fn trigger_dictation(mut app: GuiApp, source: str) needs { std.sys.Env, std.sys.Fs, idle_engine.win32.Win32 } {
+    app.detector.set_dictation_paused(true)
+    let (ok, msg) = idle_engine.dictation.trigger_hex_dictation(app.config.dictation)
+    if ok {
+        let pause_ms = std.num.max(app.config.dictation.pause_sec, 5) * 1000
+        app.dictating_until_ms = idle_engine.win32.Win32.now_ms() + pause_ms
+        add_event(mut app, "Dictation ($source)", 1)
+    } else {
+        app.detector.set_dictation_paused(app.paused_by_user)
+        add_event(mut app, msg, 3)
+    }
+}
+
+priv fn save_draft_apps(mut app: GuiApp) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let new_apps: Vec<idle_engine.config.AppTargetConfig> = []
+    for i in 0..app.state.draft_apps.len() {
+        let item = app.state.draft_apps[i]
+        if !item.enabled { continue }
+        let is_zed = idle_engine.config.is_zed_exe(item.target)
+        let args: Vec<str> = if is_zed { [] } else { item.args.clone() }
+        let wd: Option<str> = if is_zed { .None } else { item.working_directory.clone() }
+        new_apps.push(idle_engine.config.AppTargetConfig {
+            name: item.name.clone(),
+            target: item.target.clone(),
+            app_type: item.app_type,
+            args: move args,
+            enabled: true,
+            delay_ms: item.delay_ms,
+            process_match: idle_engine.discovery.resolve_process_match(item.target, args.view_of()),
+            working_directory: wd,
+            maximize: item.maximize,
+        })
+    }
+    app.config.apps = new_apps.clone()
+    app.config.save_to_file()
+    app.executor.apps = move new_apps
+    app.executor.refresh_pwa_cache()
+    let rows = rebuild_apps_rows(mut app)
+    app.state.committed_apps = clone_rows(rows.view_of())
+    app.state.draft_apps = move rows
+    add_event(mut app, "Saved ${app.config.apps.len()} apps", 2)
+}
+
+priv fn process_actions(mut app: GuiApp, mut want_open_main: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    if app.state.actions.is_empty() { return }
+    let pending = std.mem.replace(mut app.state.actions, [])
+
+    for act in move pending {
+        match move act {
+            .TogglePause => {
+                app.paused_by_user = !app.paused_by_user
+                app.detector.set_dictation_paused(app.paused_by_user)
+                if app.paused_by_user {
+                    app.detector.status.state = .Paused
+                    add_event(mut app, "Paused", 0)
+                } else {
+                    if app.detector.status.input_device_index is .Some(_) {
+                        app.detector.status.state = .Listening
+                    }
+                    add_event(mut app, "Resumed", 2)
+                }
+            },
+            .LaunchAll => {
+                add_event(mut app, "Launching", 1)
+                app.voice.play_activation_sequence()
+                let results = app.executor.launch_all(false)
+                let ok_n: u64 = 0
+                for j in 0..results.len() {
+                    if results[j].success { ok_n += 1 }
+                }
+                add_event(mut app, "Launched $ok_n/${results.len()} apps", 2)
+                app.detector.trigger_cooldown(mut app.bus)
+                sync_model(mut app, true)
+            },
+            .ClearEvents => {
+                app.state.events.clear()
+                app.state.dirty_model = true
+            },
+            .Calibrate => {
+                app.calibrating = true
+                if app.detector.calibrate_sync(mut app.bus) {
+                    app.config.audio.peak_threshold = app.detector.status.peak_threshold
+                    app.config.audio.crest_threshold = app.detector.status.crest_threshold
+                    app.config.save_to_file()
+                    add_event(mut app, "Room calibrated", 2)
+                } else {
+                    add_event(mut app, "No microphone found", 4)
+                }
+                app.calibrating = false
+            },
+            .ScanApps => {
+                app.discovered = idle_engine.discovery.scan_installed_apps()
+                add_event(mut app, "Found ${app.discovered.len()} apps", 0)
+                sync_model(mut app, true)
+            },
+            .SaveApps => save_draft_apps(mut app),
+            .SetMode { mode } => {
+                app.detector.set_trigger_mode(mode)
+                app.config.keywords.trigger_mode = mode
+                app.config.save_to_file()
+            },
+            .SetPattern { pattern } => {
+                app.config.audio.pattern = pattern
+                app.detector.config.pattern = pattern
+                app.config.save_to_file()
+            },
+            .SetKeywords => {
+                app.config.keywords.keywords = app.state.keywords.clone()
+                app.config.save_to_file()
+                let wake = if app.config.dictation.enabled { app.config.dictation.wake_phrase } else { "" }
+                app.detector.update_keywords(app.config.keywords.keywords.clone(), wake)
+            },
+            .SetDictation => {
+                app.config.dictation.enabled = app.state.dict_enabled
+                let wp = app.state.dict_wake_phrase.trim()
+                if !wp.is_empty() { app.config.dictation.wake_phrase = wp.clone() }
+                app.config.dictation.engine = app.state.dict_engine.clone()
+                let hk = app.state.dict_hotkey.trim()
+                if !hk.is_empty() { app.config.dictation.hotkey = hk.clone() }
+                app.config.save_to_file()
+                let wake = if app.config.dictation.enabled { app.config.dictation.wake_phrase } else { "" }
+                app.detector.update_keywords(app.config.keywords.keywords.clone(), wake)
+            },
+            .OpenHexUrl => {
+                let _ = idle_engine.win32.Win32.open_url("https://anoma.ly/hex/blood/")
+            },
+            .SetAudio => {
+                app.config.audio.device_index = app.state.device_index
+                app.detector.config.device_index = app.state.device_index
+                app.config.audio.peak_threshold = app.state.peak_threshold
+                app.detector.status.peak_threshold = app.state.peak_threshold
+                app.detector.config.peak_threshold = app.state.peak_threshold
+                app.config.audio.crest_threshold = app.state.crest_threshold
+                app.detector.status.crest_threshold = app.state.crest_threshold
+                app.detector.config.crest_threshold = app.state.crest_threshold
+                app.config.audio.cooldown_ms = app.state.cooldown_ms
+                app.detector.config.cooldown_ms = app.state.cooldown_ms
+                app.config.save_to_file()
+            },
+            .SetAutostart { enabled } => {
+                let ok = if enabled {
+                    idle_engine.autostart.enable_autostart("", true)
+                } else {
+                    idle_engine.autostart.disable_autostart()
+                }
+                app.state.autostart = idle_engine.autostart.is_autostart_enabled()
+                add_event(mut app, if ok { (if enabled { "Autostart enabled" } else { "Autostart disabled" }) } else { "Autostart update failed" }, if ok { 0 } else { 4 })
+            },
+            .ReinstallCli => {
+                let (ok, _) = idle_engine.cli_installer.install_cli_tools()
+                app.state.cli_installed = idle_engine.cli_installer.is_cli_installed()
+                add_event(mut app, if ok { "CLI installed" } else { "CLI install failed" }, if ok { 2 } else { 4 })
+            },
+            .TriggerDictate => trigger_dictation(mut app, "manual"),
+            .OpenMain => {
+                app.close_tray_req = true
+                want_open_main = true
+            },
+            .CloseTray => app.close_tray_req = true,
+            .Quit => app.running = false,
+        }
+    }
+}
+
+priv fn drain_engine_events(mut app: GuiApp) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let evs = app.bus.drain()
+    for i in 0..evs.len() {
+        match evs[i] {
+            .AudioFrame { metrics, raw_peak } => {
+                app.current_peak = raw_peak
+                app.current_crest = metrics.crest_factor
+                app.state.dirty_model = true
+            },
+            .ClapDetected { clap_index, pattern, peak: _, crest_factor: _, timestamp_ms: _ } => {
+                if !app.paused_by_user {
+                    let msg = if pattern == "SINGLE_CLAP" { "Single clap" }
+                        else if clap_index == 1 { "Clap 1 of 2" }
+                        else { "Double clap" }
+                    add_event(mut app, msg, 2)
+                }
+            },
+            .VoiceKeywordDetected { keyword, confidence: _, timestamp_ms: _ } => {
+                if app.config.dictation.enabled && idle_engine.dictation.is_wake_phrase(keyword, app.config.dictation.wake_phrase) {
+                    trigger_dictation(mut app, keyword)
+                } else {
+                    add_event(mut app, "Keyword \"$keyword\"", 2)
+                }
+            },
+            .LaunchTriggered { trigger_source, timestamp_ms: _ } => {
+                if !app.paused_by_user {
+                    add_event(mut app, "Trigger ($trigger_source)", 1)
+                    app.voice.play_activation_sequence()
+                    let results = app.executor.launch_all(false)
+                    let ok_n: u64 = 0
+                    for j in 0..results.len() {
+                        if results[j].success { ok_n += 1 }
+                    }
+                    add_event(mut app, "Launched $ok_n/${results.len()} apps", 2)
+                    app.detector.trigger_cooldown(mut app.bus)
+                    sync_model(mut app, true)
+                }
+            },
+            .StateChanged { old_state: _, new_state, reason: _ } => {
+                if new_state is .Cooldown {
+                    add_event(mut app, "Cooldown active", 3)
+                }
+                app.state.dirty_model = true
+            },
+            .LaunchProgress { app_name: _, status: _, index: _, total: _, error: _ } => (),
+        }
+    }
+}
+
+priv fn apply_main_titlebar(sh: ui.Window, collapsed: bool) needs { idle_engine.win32.Win32 } {
+    // Keep the sidebar toggle button clickable (HTCLIENT) across the full 36 pt drag band.
+    let bx: f32 = if collapsed { 4.0 } else { idle_engine.gui_theme.SIDEBAR_W - 44.0 }
+    let _ = idle_engine.win32.Win32.ui_apply_main_chrome(
+        sh.host_handle(),
+        idle_engine.gui_theme.TITLEBAR_H,
+        bx, 0.0, 44.0, idle_engine.gui_theme.TITLEBAR_H,
+    )
+}
+
+pub fn GuiApp.run(mut app: GuiApp, start_hidden: bool = false) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32, ui.WindowHost } {
+    if idle_engine.win32.Win32.tray_init() != 0 {
+        return
+    }
+        defer idle_engine.win32.Win32.tray_shutdown()
+
+        app.state.dict_wake_phrase = app.config.dictation.wake_phrase.clone()
+        app.state.dict_hotkey = app.config.dictation.hotkey.clone()
+        app.state.cooldown_draft = "${app.config.audio.cooldown_ms}"
+
+        refresh_meta(mut app)
+        app.detector.start(mut app.bus)
+        add_event(mut app, "Started", 2)
+        sync_model(mut app, true)
+
+        let main_win: Option<ui.Window> = .None
+        let main_scene: Option<ui.Scene<GuiMsg>> = .None
+        let last_collapsed_chrome = false
+
+        let tray_win: Option<ui.Window> = .None
+        let tray_scene: Option<ui.Scene<GuiMsg>> = .None
+
+        let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, empty_ev)
+        let text_meas = ui.OutlineText {}
+
+        let want_open_main = !start_hidden
+        let want_toggle_tray = false
+
+        while app.running {
+            idle_engine.win32.Win32.tray_pump()
+            loop {
+                let tev = idle_engine.win32.Win32.tray_poll_event()
+                if tev == idle_engine.win32.TRAY_EV_NONE { break }
+                match tev {
+                    idle_engine.win32.TRAY_EV_OPEN => want_open_main = true,
+                    idle_engine.win32.TRAY_EV_TOGGLE => want_toggle_tray = true,
+                    idle_engine.win32.TRAY_EV_LAUNCH => app.state.actions.push(.LaunchAll),
+                    idle_engine.win32.TRAY_EV_PAUSE => app.state.actions.push(.TogglePause),
+                    idle_engine.win32.TRAY_EV_DICTATE => app.state.actions.push(.TriggerDictate),
+                    idle_engine.win32.TRAY_EV_QUIT => app.running = false,
+                    _ => (),
+                }
+            }
+            if !app.running { break }
+
+            if want_open_main {
+                want_open_main = false
+                app.close_tray_req = true
+                if main_win is .None {
+                    let sh = ui.Window.open(
+                        idle_engine.gui_theme.MAIN_W,
+                        idle_engine.gui_theme.MAIN_H,
+                        "Idle",
+                        .Light,
+                        ui.SurfaceMode.Standard {
+                            unified_toolbar: true,
+                            min_w_pt: idle_engine.gui_theme.MAIN_MIN_W,
+                            min_h_pt: idle_engine.gui_theme.MAIN_MIN_H,
+                        },
+                    )
+                    if sh.is_open() {
+                        let sc = ui.Scene.open<GuiMsg>(1024u64, idle_engine.gui_theme.MAIN_W, idle_engine.gui_theme.MAIN_H)
+                        if app.state.reduce_motion { sc.prefer(.Reduced) }
+                        apply_main_titlebar(sh, app.state.sidebar_collapsed)
+                        last_collapsed_chrome = app.state.sidebar_collapsed
+                        main_win = .Some(move sh)
+                        main_scene = .Some(move sc)
+                        app.state.dirty_model = true
+                    }
+                }
+            }
+
+            if want_toggle_tray {
+                want_toggle_tray = false
+                if tray_win is .Some(_) {
+                    app.close_tray_req = true
+                } else {
+                    let tsh = ui.Window.open(
+                        idle_engine.gui_theme.TRAY_W,
+                        idle_engine.gui_theme.TRAY_H,
+                        "Idle",
+                        .Light,
+                        ui.SurfaceMode.FloatingPanel { focus: .Activating },
+                    )
+                    if tsh.is_open() {
+                        let _ = idle_engine.win32.Win32.ui_apply_tray_chrome(
+                            tsh.host_handle(),
+                            idle_engine.gui_theme.TRAY_W.to_i32(),
+                            idle_engine.gui_theme.TRAY_H.to_i32(),
+                        )
+                        let tsc = ui.Scene.open<GuiMsg>(512u64, idle_engine.gui_theme.TRAY_W, idle_engine.gui_theme.TRAY_H)
+                        if app.state.reduce_motion { tsc.prefer(.Reduced) }
+                        tray_win = .Some(move tsh)
+                        tray_scene = .Some(move tsc)
+                        app.state.dirty_model = true
+                    }
+                }
+            }
+
+            let now = idle_engine.win32.Win32.now_ms()
+            if app.dictating_until_ms > 0 && now >= app.dictating_until_ms {
+                app.dictating_until_ms = 0
+                app.detector.set_dictation_paused(app.paused_by_user)
+                add_event(mut app, "Dictation ended", 0)
+            }
+
+            if !app.paused_by_user && app.dictating_until_ms == 0 {
+                app.detector.poll(mut app.bus)
+            }
+            drain_engine_events(mut app)
+            process_actions(mut app, mut want_open_main)
+            if !app.running { break }
+
+            if now >= app.last_meta_ms && now - app.last_meta_ms >= 10000 {
+                refresh_meta(mut app)
+            }
+            if app.state.dirty_model || (now >= app.last_sync_ms && now - app.last_sync_ms >= 250) {
+                sync_model(mut app, now >= app.last_sync_ms && now - app.last_sync_ms >= 1000)
+            }
+
+            // Close tray popover if requested
+            if app.close_tray_req {
+                app.close_tray_req = false
+                if std.mem.replace(mut tray_win, .None) is .Some(tsh) {
+                    tsh.close()
+                }
+                tray_scene = .None
+            }
+
+            // Pump Main Window (destroy-on-close releases D3D12 while engine stays live in tray!)
+            if main_win is .Some(_) && main_scene is .Some(_) {
+                let .Some(sh) = std.mem.replace(mut main_win, .None) else { continue }
+                let .Some(sc) = std.mem.replace(mut main_scene, .None) else {
+                    main_win = .Some(move sh)
+                    continue
+                }
+                if app.state.sidebar_collapsed != last_collapsed_chrome {
+                    apply_main_titlebar(sh, app.state.sidebar_collapsed)
+                    last_collapsed_chrome = app.state.sidebar_collapsed
+                }
+                let alive = sh.poll_inputs_with(
+                    0u64,
+                    mut ev_buf.view_of_mut(),
+                    mut sc,
+                    mut app.state,
+                    text_meas,
+                    draw_main,
+                    apply_msg,
+                )
+                if !alive || sc.quit {
+                    sh.close()
+                } else {
+                    if app.state.dirty_model {
+                        sc.invalidate()
+                        app.state.dirty_model = false
+                    }
+                    let kind = sc.step_host_with(app.state, mut sh, draw_main)
+                    let active = sc.wants_frame()
+                    if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+                        let _ = sh.present(mut sc, kind, active)
+                    }
+                    main_win = .Some(move sh)
+                    main_scene = .Some(move sc)
+                }
+                process_actions(mut app, mut want_open_main)
+            }
+
+            // Pump Tray Popover Window
+            if tray_win is .Some(_) && tray_scene is .Some(_) {
+                let .Some(tsh) = std.mem.replace(mut tray_win, .None) else { continue }
+                let .Some(tsc) = std.mem.replace(mut tray_scene, .None) else {
+                    tray_win = .Some(move tsh)
+                    continue
+                }
+                let talive = tsh.poll_inputs_with(
+                    0u64,
+                    mut ev_buf.view_of_mut(),
+                    mut tsc,
+                    mut app.state,
+                    text_meas,
+                    draw_tray,
+                    apply_msg,
+                )
+                if !talive || tsc.quit || app.close_tray_req {
+                    tsh.close()
+                    app.close_tray_req = false
+                } else {
+                    if app.state.dirty_model {
+                        tsc.invalidate()
+                        app.state.dirty_model = false
+                    }
+                    let kind = tsc.step_host_with(app.state, mut tsh, draw_tray)
+                    let active = tsc.wants_frame()
+                    if !(kind is ui.engine.FrameKind.Idle) || tsh.has_pending_submit() || tsh.needs_active_disarm(active) {
+                        let _ = tsh.present(mut tsc, kind, active)
+                    }
+                    tray_win = .Some(move tsh)
+                    tray_scene = .Some(move tsc)
+                }
+                process_actions(mut app, mut want_open_main)
+            }
+
+            idle_engine.win32.Win32.sleep_ms(if main_win is .Some(_) || tray_win is .Some(_) { 10u32 } else { 16u32 })
+        }
+
+        if std.mem.replace(mut tray_win, .None) is .Some(tsh) { tsh.close() }
+        if std.mem.replace(mut main_win, .None) is .Some(sh) { sh.close() }
+        app.detector.stop(mut app.bus)
+}

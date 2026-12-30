@@ -1,6 +1,8 @@
 namespace idle_engine
 
 priv struct CliArgs {
+    gui: bool = false
+    tray: bool = false
     hud: bool = false
     daemon: bool = false
     test_launch: bool = false
@@ -13,6 +15,8 @@ priv struct CliArgs {
     remove_autostart: bool = false
     install_cli: bool = false
     uninstall_cli: bool = false
+    install_app: bool = false
+    uninstall_app: bool = false
     status: bool = false
     list_apps: bool = false
     scan_apps: bool = false
@@ -31,6 +35,8 @@ priv fn parse_args(raw: [str]) -> Result<CliArgs, str> {
     while i < raw.len() {
         let a = raw[i]
         match a {
+            "--gui" => out.gui = true,
+            "--tray" => out.tray = true,
             "--hud" => out.hud = true,
             "--daemon" => out.daemon = true,
             "--test-launch" => out.test_launch = true,
@@ -41,6 +47,8 @@ priv fn parse_args(raw: [str]) -> Result<CliArgs, str> {
             "--remove-autostart" => out.remove_autostart = true,
             "--install-cli" => out.install_cli = true,
             "--uninstall-cli" => out.uninstall_cli = true,
+            "--install-app" => out.install_app = true,
+            "--uninstall-app" => out.uninstall_app = true,
             "--status" => out.status = true,
             "--list-apps" => out.list_apps = true,
             "--scan-apps" => out.scan_apps = true,
@@ -96,7 +104,9 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("I.D.L.E. (Intelligent Digital Launch Engine) - Native Blood Edition 2.0.0\n\n")
     print_out("Usage: idle-engine [OPTIONS]\n\n")
     print_out("Options:\n")
-    print_out("  --hud                  Launch interactive Terminal HUD (default)\n")
+    print_out("  --gui                  Open desktop window (default)\n")
+    print_out("  --tray                 Start minimized to system tray\n")
+    print_out("  --hud                  Launch legacy interactive Terminal HUD\n")
     print_out("  --daemon               Run headlessly in the background\n")
     print_out("  --test-launch          Trigger workspace launch protocol immediately\n")
     print_out("  --dry-run-launch       Print resolved launch commands (Zed & PWAs) without launching\n")
@@ -108,6 +118,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("  --remove-autostart     Disable automatic startup with Windows\n")
     print_out("  --install-cli          Register global terminal commands\n")
     print_out("  --uninstall-cli        Remove global terminal commands\n")
+    print_out("  --install-app          Install Idle to Start Menu (%LOCALAPPDATA%\\Programs\\IDLE)\n")
+    print_out("  --uninstall-app        Remove installed app and Start Menu shortcut\n")
     print_out("  --status               Check system status and configuration\n")
     print_out("  --list-apps            List configured workspace target apps\n")
     print_out("  --scan-apps            Scan PC for installed apps and PWAs\n")
@@ -206,6 +218,12 @@ priv fn run_daemon(
         let events = bus.drain()
         for i in 0..events.len() {
             match events[i] {
+                .VoiceKeywordDetected { keyword, confidence: _, timestamp_ms: _ } => {
+                    if cfg.dictation.enabled && idle_engine.dictation.is_wake_phrase(keyword, cfg.dictation.wake_phrase) {
+                        let (ok, msg) = idle_engine.dictation.trigger_hex_dictation(cfg.dictation)
+                        print_out("[I.D.L.E.] Dictation ($keyword): $msg (ok=$ok)\n")
+                    }
+                },
                 .LaunchTriggered { trigger_source, timestamp_ms: _ } => {
                     print_out("[I.D.L.E.] Trigger confirmed ($trigger_source)! Launching workspace...\n")
                     voice.play_activation_sequence()
@@ -220,7 +238,7 @@ priv fn run_daemon(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, idle_engine.win32.Win32 } {
+    provide { std.sys.Host, idle_engine.win32.Win32, ui.WindowHost } {
         idle_engine.win32.Win32.console_init()
         let raw_args = std.os.args()
         let args = match parse_args(raw_args.view_of()) {
@@ -297,6 +315,26 @@ pub fn main() -> u8 {
             }
             return if ok { 0 } else { 1 }
         }
+        if args.install_app {
+            let (ok, actions) = idle_engine.cli_installer.install_windows_app()
+            if ok {
+                print_out("[OK] Idle installed to Start Menu!\n")
+            } else {
+                print_out("[FAIL] Could not finish installing Idle.\n")
+            }
+            for i in 0..actions.len() { print_out("  - ${actions[i]}\n") }
+            return if ok { 0 } else { 1 }
+        }
+        if args.uninstall_app {
+            let (ok, actions) = idle_engine.cli_installer.uninstall_windows_app()
+            if ok {
+                print_out("[OK] Idle app installation removed.\n")
+            } else {
+                print_out("[FAIL] Could not remove Idle app installation.\n")
+            }
+            for i in 0..actions.len() { print_out("  - ${actions[i]}\n") }
+            return if ok { 0 } else { 1 }
+        }
         if args.autostart {
             let ok = idle_engine.autostart.enable_autostart()
             if ok {
@@ -359,7 +397,8 @@ pub fn main() -> u8 {
         }
 
         let bus = idle_engine.events.EventBus.new()
-        let det = idle_engine.detector.AudioDetector.new(cfg.audio.clone(), cfg.keywords.clone())
+        let wake = if cfg.dictation.enabled { cfg.dictation.wake_phrase.clone() } else { "" }
+        let det = idle_engine.detector.AudioDetector.new(cfg.audio.clone(), cfg.keywords.clone(), wake)
         let exec = idle_engine.executor.LaunchExecutor.new(cfg.apps.clone())
         let voice = idle_engine.voice.VoiceEngine.new(cfg.voice.clone())
 
@@ -368,9 +407,15 @@ pub fn main() -> u8 {
             return 0
         }
 
-        let hud = idle_engine.tui.TerminalHud.new(move cfg, move det, move exec, move voice, move bus)
-        hud.run()
-        print_out("I.D.L.E. stopped.\n")
+        if args.hud {
+            let hud = idle_engine.tui.TerminalHud.new(move cfg, move det, move exec, move voice, move bus)
+            hud.run()
+            print_out("I.D.L.E. stopped.\n")
+            return 0
+        }
+
+        let app = idle_engine.gui.GuiApp.new(move cfg, move det, move exec, move voice, move bus)
+        app.run(args.tray)
         0
     }
 }

@@ -37,12 +37,12 @@ pub fn get_bash_profile_paths() -> Vec<str> needs { std.sys.Env } {
 }
 
 pub fn generate_cmd_script(idle_root: str) -> str {
-    "@echo off\nsetlocal\nset \"IDLE_ROOT=$idle_root\"\nif \"%~1\"==\"\" (\n    \"%IDLE_ROOT%\\bin\\idle-engine.exe\" --hud\n) else (\n    \"%IDLE_ROOT%\\bin\\idle-engine.exe\" %*\n)\n"
+    "@echo off\nsetlocal\nset \"IDLE_ROOT=$idle_root\"\nif \"%~1\"==\"\" (\n    \"%IDLE_ROOT%\\bin\\idle-engine.exe\" --gui\n) else (\n    \"%IDLE_ROOT%\\bin\\idle-engine.exe\" %*\n)\n"
 }
 
 pub fn generate_bash_script(idle_root: str) -> str {
     let posix = idle_root.replace("\\", "/")
-    "#!/usr/bin/env bash\nexport IDLE_ROOT=\"$idle_root\"\nif [ $$# -eq 0 ]; then\n    \"$posix/bin/idle-engine.exe\" --hud\nelse\n    \"$posix/bin/idle-engine.exe\" \"$$@\"\nfi\n"
+    "#!/usr/bin/env bash\nexport IDLE_ROOT=\"$idle_root\"\nif [ $$# -eq 0 ]; then\n    \"$posix/bin/idle-engine.exe\" --gui\nelse\n    \"$posix/bin/idle-engine.exe\" \"$$@\"\nfi\n"
 }
 
 pub fn generate_bash_profile_block(idle_root: str) -> str {
@@ -52,7 +52,7 @@ pub fn generate_bash_profile_block(idle_root: str) -> str {
 
 pub fn generate_ps_profile_block(idle_root: str) -> str {
     let exe_path = std.path.join_in(.Windows, idle_root, "bin\\idle-engine.exe")
-    "$CLI_START_MARKER\n# I.D.L.E. - Intelligent Digital Launch Engine CLI Integration\nfunction idle {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\nfunction start-idle {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\nfunction idlex {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\nfunction idle-engine {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --hud } else { & \"$exe_path\" @args }\n}\n$CLI_END_MARKER\n"
+    "$CLI_START_MARKER\n# I.D.L.E. - Intelligent Digital Launch Engine CLI Integration\nfunction idle {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --gui } else { & \"$exe_path\" @args }\n}\nfunction start-idle {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --gui } else { & \"$exe_path\" @args }\n}\nfunction idlex {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --gui } else { & \"$exe_path\" @args }\n}\nfunction idle-engine {\n    $$env:IDLE_ROOT = \"$idle_root\"\n    if ($$args.Count -eq 0) { & \"$exe_path\" --gui } else { & \"$exe_path\" @args }\n}\n$CLI_END_MARKER\n"
 }
 
 priv fn upsert_profile_block(path: str, block: str) -> bool needs { std.sys.Fs } {
@@ -224,4 +224,85 @@ pub fn is_cli_installed() -> bool needs { std.sys.Env, std.sys.Process, std.sys.
     (std.sys.Fs.exists(std.path.join_in(.Windows, bin_dir, "idle.cmd")) ?? false)
         && (std.sys.Fs.exists(std.path.join_in(.Windows, bin_dir, "start-idle.cmd")) ?? false)
         && (std.sys.Fs.exists(std.path.join_in(.Windows, bin_dir, "idle-engine.exe")) ?? false)
+}
+
+pub fn get_install_dir() -> str needs { std.sys.Env } {
+    let local_app = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    std.path.join_in(.Windows, local_app, "Programs\\IDLE")
+}
+
+pub fn get_start_menu_shortcut_path() -> str needs { std.sys.Env } {
+    let appdata = std.sys.Env.var("APPDATA") ?? "."
+    std.path.join_in(.Windows, appdata, "Microsoft\\Windows\\Start Menu\\Programs\\Idle.lnk")
+}
+
+/// Installs the standalone native executable, generates `idle.ico`, and creates a Start Menu
+/// shortcut (`Idle.lnk`) with working directory set to the active `IDLE_ROOT` config directory.
+pub fn install_windows_app() -> (bool, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    let actions: Vec<str> = []
+    let root = idle_engine.config.get_idle_root()
+    let install_dir = get_install_dir()
+    let _ = (try std.sys.Fs.make_dir_all(install_dir)).is_ok()
+
+    let src_exe = std.path.join_in(.Windows, root, "bin\\idle-engine.exe")
+    let fallback_exe = idle_engine.win32.self_exe_path() ?? src_exe
+    let exe_to_copy = if (std.sys.Fs.exists(src_exe) ?? false) { src_exe } else { fallback_exe }
+    let dst_exe = std.path.join_in(.Windows, install_dir, "idle-engine.exe")
+
+    let bytes = std.sys.Fs.read(exe_to_copy) catch {
+        std.sys.IoError { .. } => return (false, ["Could not read $exe_to_copy"]),
+    }
+    if !(try std.sys.Fs.write(dst_exe, bytes)).is_ok() {
+        return (false, ["Could not write $dst_exe (close running Idle instances and retry)"])
+    }
+    actions.push("Installed executable to $dst_exe")
+
+    let ico_path = std.path.join_in(.Windows, install_dir, "idle.ico")
+    if idle_engine.win32.Win32.ui_write_ico(ico_path) == 0 {
+        actions.push("Generated app icon at $ico_path")
+    }
+
+    let lnk_path = get_start_menu_shortcut_path()
+    if (try std.path.parent_in(.Windows, lnk_path)).ok() is .Some(parent) {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+    }
+    let cwd = if (std.sys.Fs.exists(std.path.join_in(.Windows, root, "idle_config.yaml")) ?? false) {
+        root
+    } else {
+        install_dir
+    }
+    let rc = idle_engine.win32.Win32.ui_create_lnk(
+        lnk_path,
+        dst_exe,
+        "--gui",
+        cwd,
+        ico_path,
+        "Idle — Intelligent Digital Launch Engine",
+    )
+    if rc != 0 {
+        actions.push("Warning: could not create Start Menu shortcut at $lnk_path")
+        return (false, move actions)
+    }
+    actions.push("Created Start Menu shortcut at $lnk_path")
+    (true, move actions)
+}
+
+pub fn uninstall_windows_app() -> (bool, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let actions: Vec<str> = []
+    let lnk_path = get_start_menu_shortcut_path()
+    if (std.sys.Fs.exists(lnk_path) ?? false) {
+        let _ = (try std.sys.Fs.remove(lnk_path)).is_ok()
+        actions.push("Removed Start Menu shortcut $lnk_path")
+    }
+    let install_dir = get_install_dir()
+    let dst_exe = std.path.join_in(.Windows, install_dir, "idle-engine.exe")
+    let ico_path = std.path.join_in(.Windows, install_dir, "idle.ico")
+    if (std.sys.Fs.exists(ico_path) ?? false) {
+        let _ = (try std.sys.Fs.remove(ico_path)).is_ok()
+    }
+    if (std.sys.Fs.exists(dst_exe) ?? false) {
+        let _ = (try std.sys.Fs.remove(dst_exe)).is_ok()
+        actions.push("Removed $dst_exe")
+    }
+    (true, move actions)
 }

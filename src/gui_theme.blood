@@ -1,0 +1,136 @@
+/// Minimalist zinc monochrome design tokens & layout rails for I.D.L.E.'s native Blood UI.
+/// Concentric radii, 36 pt Windows 11 unified titlebar band, strict row rails, and critically
+/// damped spring tuning adapted from Blood Hex's `design_system.blood`.
+namespace idle_engine.gui_theme
+
+// --- Window & layout rails (4 pt base) ---
+pub const MAIN_W: f32 = 920.0
+pub const MAIN_H: f32 = 580.0
+pub const MAIN_MIN_W: f32 = 680.0
+pub const MAIN_MIN_H: f32 = 440.0
+pub const TRAY_W: f32 = 280.0
+pub const TRAY_H: f32 = 376.0
+
+pub const TITLEBAR_H: f32 = 36.0
+pub const SIDEBAR_W: f32 = 188.0
+pub const SIDEBAR_COLLAPSED_W: f32 = 52.0
+pub const PAGE_PAD_X: f32 = 28.0
+pub const PAGE_PAD_BOTTOM: f32 = 24.0
+pub const ROW_H: f32 = 42.0
+pub const SETTING_ROW_H: f32 = 44.0
+pub const NAV_ROW_H: f32 = 34.0
+pub const CONTROL_H: f32 = 30.0
+pub const BTN_H: f32 = 30.0
+pub const BTN_SM_H: f32 = 26.0
+pub const SEARCH_H: f32 = 32.0
+
+// --- Concentric radii ---
+pub const R_CARD: f32 = 10.0
+pub const R_NAV: f32 = 7.0
+pub const R_CONTROL: f32 = 6.0
+pub const R_INNER: f32 = 4.0
+
+// --- Motion (critically damped springs, zero bounce, exit faster than enter) ---
+pub const OMEGA_SIDEBAR: f32 = 32.0
+pub const OMEGA_SWITCH: f32 = 30.0
+pub const OMEGA_THUMB: f32 = 36.0
+pub const OMEGA_METER: f32 = 42.0
+
+/// Neutral zinc light palette shared across main window and tray popover.
+pub struct Palette {
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub sidebar: ui.Color
+    pub hover: ui.Color
+    pub border: ui.Color
+    pub border_strong: ui.Color
+    pub ink: ui.Color
+    pub ink_muted: ui.Color
+    pub ink_subtle: ui.Color
+    pub live: ui.Color
+    pub warning: ui.Color
+    pub warning_soft: ui.Color
+    pub danger: ui.Color
+    pub danger_soft: ui.Color
+    pub accent_fg: ui.Color
+    pub accent_hover: ui.Color
+}
+
+pub fn Palette.zinc_light() -> Palette {
+    Palette {
+        bg: ui.Color.srgb(250u8, 250u8, 250u8, 1.0),           // #FAFAFA
+        surface: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),      // #FFFFFF
+        sidebar: ui.Color.srgb(244u8, 244u8, 245u8, 1.0),      // #F4F4F5
+        hover: ui.Color.srgb(236u8, 236u8, 238u8, 1.0),        // #ECECEE
+        border: ui.Color.srgb(228u8, 228u8, 231u8, 1.0),       // #E4E4E7
+        border_strong: ui.Color.srgb(212u8, 212u8, 216u8, 1.0),// #D4D4D8
+        ink: ui.Color.srgb(24u8, 24u8, 27u8, 1.0),             // #18181B
+        ink_muted: ui.Color.srgb(82u8, 82u8, 91u8, 1.0),       // #52525B
+        ink_subtle: ui.Color.srgb(104u8, 104u8, 112u8, 1.0),   // #686870
+        live: ui.Color.srgb(21u8, 128u8, 61u8, 1.0),           // #15803D
+        warning: ui.Color.srgb(180u8, 83u8, 9u8, 1.0),         // #B45309
+        warning_soft: ui.Color.srgb(254u8, 247u8, 236u8, 1.0), // #FEF7EC
+        danger: ui.Color.srgb(185u8, 28u8, 28u8, 1.0),         // #B91C1C
+        danger_soft: ui.Color.srgb(254u8, 242u8, 242u8, 1.0),  // #FEF2F2
+        accent_fg: ui.Color.srgb(250u8, 250u8, 250u8, 1.0),    // #FAFAFA
+        accent_hover: ui.Color.srgb(39u8, 39u8, 42u8, 1.0),    // #27272A
+    }
+}
+
+pub fn font_title() -> ui.Font {
+    ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+}
+
+pub fn font_brand() -> ui.Font {
+    ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+}
+
+pub fn font_section() -> ui.Font {
+    ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+}
+
+pub fn font_body() -> ui.Font {
+    ui.Font.sized(13.0, ui.FACE_REGULAR)
+}
+
+pub fn font_body_med() -> ui.Font {
+    ui.Font.sized(13.0, ui.FACE_MEDIUM)
+}
+
+pub fn font_small() -> ui.Font {
+    ui.Font.sized(12.0, ui.FACE_REGULAR)
+}
+
+pub fn font_small_med() -> ui.Font {
+    ui.Font.sized(12.0, ui.FACE_MEDIUM)
+}
+
+pub fn font_mono() -> ui.Font {
+    ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+}
+
+/// Critically damped spring (matches Blood Hex's `Spring.step`, zero idle wakeups once settled).
+@derive(Copy)
+pub struct Spring1D {
+    pub x: f32 = 0.0
+    pub v: f32 = 0.0
+}
+
+pub fn Spring1D.at(x: f32) -> Spring1D {
+    Spring1D { x, v: 0.0 }
+}
+
+pub fn Spring1D.step(mut s: Spring1D, target: f32, omega: f32, dt: f32) -> bool {
+    let safe_dt = if dt > 0.05 { 0.05 } else if dt < 0.0 { 0.0 } else { dt }
+    let c1 = s.x - target
+    let c2 = s.v + omega * c1
+    let e = std.f32.exp(0.0 - omega * safe_dt)
+    s.x = target + (c1 + c2 * safe_dt) * e
+    s.v = (c2 - omega * (c1 + c2 * safe_dt)) * e
+    if std.f32.abs(s.x - target) < 0.004 && std.f32.abs(s.v) < 0.05 {
+        s.x = target
+        s.v = 0.0
+        return false
+    }
+    true
+}

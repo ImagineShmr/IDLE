@@ -45,10 +45,20 @@ pub struct VoiceConfig {
     pub play_arc_reactor_sfx: bool = false
 }
 
+pub struct DictationConfig {
+    pub enabled: bool = true
+    pub wake_phrase: str = "listen up"
+    pub engine: str = "HEX"
+    pub hotkey: str = "Ctrl+Alt+Space"
+    pub hex_path: str = ""
+    pub pause_sec: u64 = 15
+}
+
 pub struct IdleConfig {
     pub audio: AudioConfig = AudioConfig {}
     pub keywords: VoiceKeywordConfig = VoiceKeywordConfig {}
     pub voice: VoiceConfig = VoiceConfig {}
+    pub dictation: DictationConfig = DictationConfig {}
     pub apps: Vec<AppTargetConfig> = []
 }
 
@@ -341,6 +351,34 @@ pub fn IdleConfig.from_yaml(src: str) -> IdleConfig {
         }
     }
 
+    if root.get_view("dictation") is .Some(dc) {
+        if dc.get_view("enabled") is .Some(v) {
+            if v.as_bool() is .Some(b) { cfg.dictation.enabled = b }
+        }
+        if dc.get_view("wake_phrase") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if !s.trim().is_empty() { cfg.dictation.wake_phrase = s.trim().clone() }
+            }
+        }
+        if dc.get_view("engine") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let u = std.text.ascii_upper_str(s.trim())
+                if u == "HEX" || u == "BUILTIN" { cfg.dictation.engine = u }
+            }
+        }
+        if dc.get_view("hotkey") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if !s.trim().is_empty() { cfg.dictation.hotkey = s.trim().clone() }
+            }
+        }
+        if dc.get_view("hex_path") is .Some(v) {
+            if v.as_str() is .Some(s) { cfg.dictation.hex_path = s.trim().clone() }
+        }
+        if dc.get_view("pause_sec") is .Some(v) {
+            if v.as_u64() is .Some(n) { cfg.dictation.pause_sec = n }
+        }
+    }
+
     if root.get_view("apps") is .Some(apps_val) {
         if apps_val.as_seq_view() is .Some(items) {
             let apps: Vec<AppTargetConfig> = []
@@ -437,6 +475,14 @@ pub fn IdleConfig.to_yaml(cfg: IdleConfig) -> str {
     b.push_str("  speech_rate: ${cfg.voice.speech_rate}\n")
     b.push_str("  volume: ${cfg.voice.volume}\n")
     b.push_str("  play_arc_reactor_sfx: ${bool_str(cfg.voice.play_arc_reactor_sfx)}\n")
+
+    b.push_str("dictation:\n")
+    b.push_str("  enabled: ${bool_str(cfg.dictation.enabled)}\n")
+    b.push_str("  wake_phrase: ${idle_engine.yaml.format_str(cfg.dictation.wake_phrase)}\n")
+    b.push_str("  engine: ${idle_engine.yaml.format_str(cfg.dictation.engine)}\n")
+    b.push_str("  hotkey: ${idle_engine.yaml.format_str(cfg.dictation.hotkey)}\n")
+    b.push_str("  hex_path: ${idle_engine.yaml.format_str(cfg.dictation.hex_path)}\n")
+    b.push_str("  pause_sec: ${cfg.dictation.pause_sec}\n")
 
     if cfg.apps.is_empty() {
         b.push_str("apps: []\n")

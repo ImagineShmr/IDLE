@@ -2,7 +2,7 @@
 IDLE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export IDLE_ROOT
 if [ $# -eq 0 ]; then
-    "$IDLE_ROOT/bin/idle-engine.exe" --hud
+    "$IDLE_ROOT/bin/idle-engine.exe" --gui
 else
     "$IDLE_ROOT/bin/idle-engine.exe" "$@"
 fi

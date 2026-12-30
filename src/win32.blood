@@ -6,6 +6,7 @@ pub extern service Win32 {
     fn sleep_ms(ms: u32) = "idle_sleep_ms"
     fn now_ms() -> u64 = "idle_now_ms"
     fn unix_ms() -> u64 = "idle_unix_ms"
+    fn local_hhmmss(mut out: [u8]) -> i32 = "idle_local_hhmmss"
     fn boot_time_sec() -> u64 = "idle_boot_time_sec"
 
     fn console_init() = "idle_console_init"
@@ -30,14 +31,6 @@ pub extern service Win32 {
         mut cwd_out: [u8], mut cwd_len: i32,
     ) -> i32 = "idle_lnk_resolve"
 
-    fn lnk_create(
-        lnk_path: [u8],
-        target: [u8],
-        args: [u8],
-        cwd: [u8],
-        desc: [u8],
-    ) -> i32 = "idle_lnk_create"
-
     fn reg_app_path(name: [u8], mut out: [u8]) -> i32 = "idle_reg_app_path"
     fn env_get_user_path(mut out: [u8]) -> i32 = "idle_env_get_user_path"
     fn env_set_user_path(val: [u8]) -> i32 = "idle_env_set_user_path"
@@ -45,6 +38,16 @@ pub extern service Win32 {
     fn reg_set_run_value(name: [u8], val: [u8]) -> i32 = "idle_reg_set_run_value"
     fn reg_del_run_value(name: [u8]) -> i32 = "idle_reg_del_run_value"
     fn find_in_path(name: [u8], mut out: [u8]) -> i32 = "idle_find_in_path"
+
+    fn task_is_enabled(name: [u8]) -> i32 = "idle_task_is_enabled"
+    fn task_register_logon(
+        name: [u8],
+        exe: [u8],
+        args: [u8],
+        cwd: [u8],
+        desc: [u8],
+    ) -> i32 = "idle_task_register_logon"
+    fn task_delete(name: [u8]) -> i32 = "idle_task_delete"
 
     fn proc_is_running(exe_name: [u8]) -> i32 = "idle_proc_is_running"
     fn proc_any_cmdline_matches(exe_csv: [u8], needles_pipe: [u8]) -> i32 = "idle_proc_any_cmdline_matches"
@@ -62,10 +65,31 @@ pub extern service Win32 {
 
     fn launch_shell_cmd(cmd: [u8], cwd: [u8]) -> i32 = "idle_launch_shell_cmd"
     fn open_url(url: [u8]) -> i32 = "idle_open_url"
+    fn send_hotkey(mods: u32, vk: u32) -> i32 = "idle_send_hotkey"
 
-    fn spawn_pipe(cmdline: [u8]) -> u64 = "idle_spawn_pipe"
-    fn pipe_read_line(handle: u64, mut out: [u8]) -> i32 = "idle_pipe_read_line"
-    fn pipe_close(handle: u64) = "idle_pipe_close"
+    fn sapi_start(keywords_pipe: [u8]) -> u64 = "idle_sapi_start"
+    fn sapi_poll(handle: u64, mut out: [u8]) -> i32 = "idle_sapi_poll"
+    fn sapi_stop(handle: u64) = "idle_sapi_stop"
+    fn sapi_set_paused(handle: u64, paused: i32) -> i32 = "idle_sapi_set_paused"
+
+    fn tray_init() -> i32 = "idle_tray_init"
+    fn tray_pump() = "idle_tray_pump"
+    fn tray_poll_event() -> i32 = "idle_tray_poll_event"
+    fn tray_set_status(mode: i32) = "idle_tray_set_status"
+    fn tray_shutdown() = "idle_tray_shutdown"
+
+    fn ui_apply_main_chrome(ui_host: u64, titlebar_h: f32, ex_x: f32, ex_y: f32, ex_w: f32, ex_h: f32) -> i32 = "idle_ui_apply_main_chrome"
+    fn ui_apply_tray_chrome(ui_host: u64, logical_w: i32, logical_h: i32) -> i32 = "idle_ui_apply_tray_chrome"
+    fn ui_reduce_motion() -> i32 = "idle_ui_reduce_motion"
+    fn ui_write_ico(path: [u8]) -> i32 = "idle_ui_write_ico"
+    fn ui_create_lnk(
+        lnk_path: [u8],
+        target: [u8],
+        args: [u8],
+        cwd: [u8],
+        icon_path: [u8],
+        desc: [u8],
+    ) -> i32 = "idle_ui_create_lnk"
 
     fn tts_speak_async(text: [u8], rate: i32, volume_pct: i32) = "idle_tts_speak_async"
 }
@@ -152,6 +176,12 @@ pub fn get_user_path() -> str needs { Win32 } {
     bytes_to_str_safe(buf.view_of(), n)
 }
 
+pub fn local_hhmmss() -> str needs { Win32 } {
+    let buf = Vec.filled<u8>(16, 0u8)
+    let n = Win32.local_hhmmss(mut buf.view_of_mut())
+    bytes_to_str_safe(buf.view_of(), n)
+}
+
 pub fn reg_get_run_value(name: str) -> Option<str> needs { Win32 } {
     let buf = Vec.filled<u8>(4096, 0u8)
     let n = Win32.reg_get_run_value(name, mut buf.view_of_mut())
@@ -159,13 +189,21 @@ pub fn reg_get_run_value(name: str) -> Option<str> needs { Win32 } {
     .Some(bytes_to_str_safe(buf.view_of(), n))
 }
 
-pub fn pipe_read_line_str(handle: u64) -> Option<str> needs { Win32 } {
-    let buf = Vec.filled<u8>(2048, 0u8)
-    let n = Win32.pipe_read_line(handle, mut buf.view_of_mut())
+pub fn sapi_poll_str(handle: u64) -> Option<str> needs { Win32 } {
+    let buf = Vec.filled<u8>(1024, 0u8)
+    let n = Win32.sapi_poll(handle, mut buf.view_of_mut())
     if n < 0 { return .None }
     if n == 0 { return .Some("") }
     .Some(bytes_to_str_safe(buf.view_of(), n))
 }
+
+pub const TRAY_EV_NONE: i32 = 0
+pub const TRAY_EV_OPEN: i32 = 1
+pub const TRAY_EV_TOGGLE: i32 = 2
+pub const TRAY_EV_LAUNCH: i32 = 3
+pub const TRAY_EV_PAUSE: i32 = 4
+pub const TRAY_EV_DICTATE: i32 = 5
+pub const TRAY_EV_QUIT: i32 = 6
 
 pub fn quote_win_arg(arg: str) -> str {
     if !arg.is_empty() && !arg.contains(" ") && !arg.contains("\t") && !arg.contains("\"") {

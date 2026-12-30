@@ -6,6 +6,7 @@ pub struct AudioDetector {
     pub dsp: idle_engine.dsp.AcousticDsp
     pub status: idle_engine.state.EngineStatus
     pub keyword_detector: Option<idle_engine.voice_keyword.VoiceKeywordDetector>
+    pub dictation_wake_phrase: str = ""
     pub running: bool = false
     priv stream_handle: u64 = 0
     priv first_clap_ms: u64 = 0
@@ -17,6 +18,7 @@ pub struct AudioDetector {
 pub fn AudioDetector.new(
     move config: idle_engine.config.AudioConfig,
     move keywords_config: idle_engine.config.VoiceKeywordConfig,
+    dictation_wake_phrase: str = "",
 ) -> AudioDetector {
     let dsp = idle_engine.dsp.AcousticDsp.new(
         config.sample_rate,
@@ -28,11 +30,26 @@ pub fn AudioDetector.new(
         config.peak_threshold,
         config.crest_threshold,
     )
-    let kw_det: Option<idle_engine.voice_keyword.VoiceKeywordDetector> = if keywords_config.enabled {
+    let combined_kws = keywords_config.keywords.clone()
+    let wake_trimmed = dictation_wake_phrase.trim()
+    if !wake_trimmed.is_empty() {
+        let wake_lower = std.text.ascii_lower_str(wake_trimmed)
+        let exists = for i in 0..combined_kws.len() {
+            if std.text.ascii_lower_str(combined_kws[i].trim()) == wake_lower {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            combined_kws.push(wake_lower)
+        }
+    }
+    let kw_det: Option<idle_engine.voice_keyword.VoiceKeywordDetector> = if keywords_config.enabled || !wake_trimmed.is_empty() {
         .Some(idle_engine.voice_keyword.VoiceKeywordDetector.new(
-            keywords_config.keywords.clone(),
+            move combined_kws,
             keywords_config.min_confidence,
-            !(keywords_config.trigger_mode is .ClapOnly),
+            !(keywords_config.trigger_mode is .ClapOnly) || !wake_trimmed.is_empty(),
         ))
     } else {
         .None
@@ -44,8 +61,52 @@ pub fn AudioDetector.new(
         dsp: move dsp,
         status: move status,
         keyword_detector: move kw_det,
+        dictation_wake_phrase: wake_trimmed.clone(),
         sample_buf: Vec.filled<f32>(if chunk_cap > 0 { chunk_cap } else { 1024 }, 0.0),
     }
+}
+
+pub fn AudioDetector.set_dictation_paused(mut det: AudioDetector, paused: bool) needs { idle_engine.win32.Win32 } {
+    if det.keyword_detector is .Some(ref_k) {
+        ref_k.set_paused(paused)
+    }
+}
+
+pub fn AudioDetector.update_keywords(
+    mut det: AudioDetector,
+    move keywords: Vec<str>,
+    dictation_wake_phrase: str = "",
+) needs { idle_engine.win32.Win32 } {
+    det.keywords_config.keywords = keywords.clone()
+    let wake_trimmed = dictation_wake_phrase.trim()
+    det.dictation_wake_phrase = wake_trimmed.clone()
+    let combined = keywords.clone()
+    if !wake_trimmed.is_empty() {
+        let wl = std.text.ascii_lower_str(wake_trimmed)
+        let exists = for i in 0..combined.len() {
+            if std.text.ascii_lower_str(combined[i].trim()) == wl {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            combined.push(wl)
+        }
+    }
+    if std.mem.take(mut det.keyword_detector) is .Some(old_k) {
+        old_k.stop()
+    }
+    let active = !(det.status.trigger_mode is .ClapOnly) || !wake_trimmed.is_empty()
+    let new_k = idle_engine.voice_keyword.VoiceKeywordDetector.new(
+        move combined,
+        det.keywords_config.min_confidence,
+        active,
+    )
+    if det.running && det.stream_handle != 0 && active {
+        new_k.start()
+    }
+    det.keyword_detector = .Some(move new_k)
 }
 
 priv fn set_state(
@@ -67,8 +128,9 @@ pub fn AudioDetector.set_trigger_mode(
 ) needs { idle_engine.win32.Win32 } {
     det.status.trigger_mode = mode
     det.keywords_config.trigger_mode = mode
+    let need_kw = !(mode is .ClapOnly) || !det.dictation_wake_phrase.is_empty()
     if std.mem.take(mut det.keyword_detector) is .Some(k) {
-        if mode is .ClapOnly {
+        if !need_kw {
             k.enabled = false
             k.stop()
         } else {
@@ -144,7 +206,8 @@ pub fn AudioDetector.start(
     }
 
     if open_stream(mut det) {
-        if !(det.status.trigger_mode is .ClapOnly) {
+        let need_kw = !(det.status.trigger_mode is .ClapOnly) || !det.dictation_wake_phrase.is_empty()
+        if need_kw {
             if std.mem.take(mut det.keyword_detector) is .Some(k) {
                 k.enabled = true
                 k.start()
@@ -312,20 +375,28 @@ pub fn AudioDetector.poll(
         }
     }
 
-    // 2. Poll voice keyword detector pipe
-    if !(det.status.trigger_mode is .ClapOnly) {
+    // 2. Poll native SAPI5 voice keyword detector
+    let listen_kw = !(det.status.trigger_mode is .ClapOnly) || !det.dictation_wake_phrase.is_empty()
+    if listen_kw {
         if std.mem.take(mut det.keyword_detector) is .Some(k) {
             let matches = k.poll()
             for i in 0..matches.len() {
                 let m = matches[i]
-                det.status.voice_trigger_count += 1
-                det.last_trigger_ms = m.timestamp_ms
-                set_state(mut det, .Launching, "Keyword \"${m.keyword}\" detected", mut bus)
+                let is_dictation = idle_engine.dictation.is_wake_phrase(m.keyword, det.dictation_wake_phrase)
                 bus.publish(.VoiceKeywordDetected {
                     keyword: m.keyword.clone(),
                     confidence: m.confidence,
                     timestamp_ms: m.timestamp_ms,
                 })
+                if is_dictation {
+                    continue
+                }
+                if det.status.trigger_mode is .ClapOnly {
+                    continue
+                }
+                det.status.voice_trigger_count += 1
+                det.last_trigger_ms = m.timestamp_ms
+                set_state(mut det, .Launching, "Keyword \"${m.keyword}\" detected", mut bus)
                 bus.publish(.LaunchTriggered {
                     trigger_source: "VOICE_KEYWORD:\"${m.keyword}\"",
                     timestamp_ms: m.timestamp_ms,
@@ -347,7 +418,8 @@ pub fn AudioDetector.poll(
     } else if det.stream_handle == 0 && now_ms >= det.last_reconnect_ms && now_ms - det.last_reconnect_ms >= 2000 {
         det.last_reconnect_ms = now_ms
         if open_stream(mut det) {
-            if !(det.status.trigger_mode is .ClapOnly) {
+            let need_kw = !(det.status.trigger_mode is .ClapOnly) || !det.dictation_wake_phrase.is_empty()
+            if need_kw {
                 if std.mem.take(mut det.keyword_detector) is .Some(k) {
                     k.enabled = true
                     k.start()
