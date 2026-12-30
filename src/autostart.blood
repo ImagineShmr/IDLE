@@ -1,5 +1,8 @@
 namespace idle_engine.autostart
 
+pub const TASK_NAME: str = "IDLE"
+pub const RUN_VALUE_NAME: str = "IDLE"
+
 pub fn get_startup_dir() -> str needs { std.sys.Env } {
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     let base = if !appdata.is_empty() {
@@ -14,14 +17,55 @@ pub fn get_shortcut_path() -> str needs { std.sys.Env } {
     std.path.join_in(.Windows, get_startup_dir(), "IDLE.lnk")
 }
 
-pub fn is_autostart_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
-    std.sys.Fs.exists(get_shortcut_path()) ?? false
+pub fn ps_quote(s: str) -> str {
+    "'${s.replace("'", "''")}'"
+}
+
+pub fn build_run_value(target: str, args: str) -> str {
+    if args.is_empty() {
+        "\"$target\""
+    } else {
+        "\"$target\" $args"
+    }
+}
+
+/// Builds the non-admin Task Scheduler registration command scoped to the current user.
+/// Using a logon task avoids Explorer's Startup-folder serialization delay after boot.
+pub fn build_task_script(exe_path: str, args: str, cwd: str) -> str {
+    let arg_part = if args.is_empty() { "" } else { " -Argument ${ps_quote(args)}" }
+    let cwd_part = if cwd.is_empty() { "" } else { " -WorkingDirectory ${ps_quote(cwd)}" }
+    "$$u = if ($$env:USERDOMAIN) { \"$$env:USERDOMAIN\\$$env:USERNAME\" } else { $$env:USERNAME }; $$a = New-ScheduledTaskAction -Execute ${ps_quote(exe_path)}$arg_part$cwd_part; $$t = New-ScheduledTaskTrigger -AtLogOn -User $$u; $$p = New-ScheduledTaskPrincipal -UserId $$u -LogonType Interactive -RunLevel Limited; $$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName ${ps_quote(TASK_NAME)} -Action $$a -Trigger $$t -Principal $$p -Settings $$s -Description 'Intelligent Digital Launch Engine' -Force -ErrorAction Stop | Out-Null"
+}
+
+priv fn run_exe_ok(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    out.is_some()
+}
+
+priv fn has_scheduled_task() -> bool needs { std.sys.Process } {
+    run_exe_ok("schtasks.exe", ["/Query", "/TN", TASK_NAME])
+}
+
+priv fn remove_legacy_shortcut() needs { std.sys.Env, std.sys.Fs } {
+    let shortcut = get_shortcut_path()
+    if (std.sys.Fs.exists(shortcut) ?? false) {
+        let _ = (try std.sys.Fs.remove(shortcut)).is_ok()
+    }
+}
+
+pub fn is_autostart_enabled() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    if idle_engine.win32.reg_get_run_value(RUN_VALUE_NAME) is .Some(_) {
+        return true
+    }
+    if (std.sys.Fs.exists(get_shortcut_path()) ?? false) {
+        return true
+    }
+    has_scheduled_task()
 }
 
 pub fn enable_autostart(target_script: str = "") -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
-    let startup_dir = get_startup_dir()
-    let _ = (try std.sys.Fs.make_dir_all(startup_dir)).is_ok()
-    let shortcut = get_shortcut_path()
     let root = idle_engine.config.get_idle_root()
     let target = if !target_script.is_empty() {
         target_script
@@ -30,20 +74,31 @@ pub fn enable_autostart(target_script: str = "") -> bool needs { std.sys.Env, st
         if (std.sys.Fs.exists(exe) ?? false) { exe } else { std.path.join_in(.Windows, root, "start_idle.bat") }
     }
     let cwd = (try std.path.parent_in(.Windows, target)).ok() ?? root
-    let rc = idle_engine.win32.Win32.lnk_create(
-        shortcut,
-        target,
-        "",
-        cwd,
-        "Intelligent Digital Launch Engine",
-    )
-    rc == 0 && (std.sys.Fs.exists(shortcut) ?? false)
-}
+    let args = if std.text.ascii_lower_str(target).ends_with(".exe") { "--hud" } else { "" }
 
-pub fn disable_autostart() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let shortcut = get_shortcut_path()
-    if !(std.sys.Fs.exists(shortcut) ?? false) {
+    // Remove legacy Startup-folder shortcut so Windows does not double-launch slowly
+    remove_legacy_shortcut()
+
+    let script = build_task_script(target, args, cwd)
+    let task_ok = run_exe_ok(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+    )
+    if task_ok && has_scheduled_task() {
+        let _ = idle_engine.win32.Win32.reg_del_run_value(RUN_VALUE_NAME)
         return true
     }
-    (try std.sys.Fs.remove(shortcut)).is_ok()
+
+    // Fallback: HKCU Run key (starts far earlier than Explorer's Startup folder)
+    let run_val = build_run_value(target, args)
+    idle_engine.win32.Win32.reg_set_run_value(RUN_VALUE_NAME, run_val) == 0
+}
+
+pub fn disable_autostart() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, idle_engine.win32.Win32 } {
+    if has_scheduled_task() {
+        let _ = run_exe_ok("schtasks.exe", ["/Delete", "/TN", TASK_NAME, "/F"])
+    }
+    let _ = idle_engine.win32.Win32.reg_del_run_value(RUN_VALUE_NAME)
+    remove_legacy_shortcut()
+    !is_autostart_enabled()
 }

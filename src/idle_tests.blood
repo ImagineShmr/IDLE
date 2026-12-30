@@ -271,6 +271,24 @@ test "cli script generators point directly to native idle-engine.exe" {
     assert !ps.contains("python.exe")
 }
 
+test "autostart task script and run value format safely" {
+    let exe = "C:\\My Project\\IDLE's App\\bin\\idle-engine.exe"
+    let cwd = "C:\\My Project\\IDLE's App\\bin"
+    let script = idle_engine.autostart.build_task_script(exe, "--hud", cwd)
+    assert script.contains("Register-ScheduledTask")
+    assert script.contains("-AtLogOn")
+    assert script.contains("-LogonType Interactive")
+    assert script.contains("-RunLevel Limited")
+    assert script.contains("-AllowStartIfOnBatteries")
+    assert script.contains("$$env:USERDOMAIN")
+    assert script.contains("$$env:USERNAME")
+    assert script.contains("'C:\\My Project\\IDLE''s App\\bin\\idle-engine.exe'")
+    assert script.contains("-Argument '--hud'")
+    assert script.contains("-WorkingDirectory 'C:\\My Project\\IDLE''s App\\bin'")
+    assert idle_engine.autostart.build_run_value(exe, "--hud") == "\"C:\\My Project\\IDLE's App\\bin\\idle-engine.exe\" --hud"
+    assert idle_engine.autostart.build_run_value("C:\\MyProject\\IDLE\\start_idle.bat", "") == "\"C:\\MyProject\\IDLE\\start_idle.bat\""
+}
+
 test "live windows discovers installed YouTube Music PWA and resolves idle root" {
     provide { std.sys.Host, idle_engine.win32.Win32 } {
         let root = idle_engine.config.get_idle_root()

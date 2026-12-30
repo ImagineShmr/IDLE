@@ -41,6 +41,9 @@ pub extern service Win32 {
     fn reg_app_path(name: [u8], mut out: [u8]) -> i32 = "idle_reg_app_path"
     fn env_get_user_path(mut out: [u8]) -> i32 = "idle_env_get_user_path"
     fn env_set_user_path(val: [u8]) -> i32 = "idle_env_set_user_path"
+    fn reg_get_run_value(name: [u8], mut out: [u8]) -> i32 = "idle_reg_get_run_value"
+    fn reg_set_run_value(name: [u8], val: [u8]) -> i32 = "idle_reg_set_run_value"
+    fn reg_del_run_value(name: [u8]) -> i32 = "idle_reg_del_run_value"
     fn find_in_path(name: [u8], mut out: [u8]) -> i32 = "idle_find_in_path"
 
     fn proc_is_running(exe_name: [u8]) -> i32 = "idle_proc_is_running"
@@ -147,6 +150,13 @@ pub fn get_user_path() -> str needs { Win32 } {
     let buf = Vec.filled<u8>(32768, 0u8)
     let n = Win32.env_get_user_path(mut buf.view_of_mut())
     bytes_to_str_safe(buf.view_of(), n)
+}
+
+pub fn reg_get_run_value(name: str) -> Option<str> needs { Win32 } {
+    let buf = Vec.filled<u8>(4096, 0u8)
+    let n = Win32.reg_get_run_value(name, mut buf.view_of_mut())
+    if n <= 0 { return .None }
+    .Some(bytes_to_str_safe(buf.view_of(), n))
 }
 
 pub fn pipe_read_line_str(handle: u64) -> Option<str> needs { Win32 } {

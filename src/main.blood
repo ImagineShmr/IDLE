@@ -300,18 +300,18 @@ pub fn main() -> u8 {
         if args.autostart {
             let ok = idle_engine.autostart.enable_autostart()
             if ok {
-                print_out("[OK] I.D.L.E. added to Windows Startup folder.\n")
+                print_out("[OK] I.D.L.E. autostart enabled (Task Scheduler / Run key).\n")
             } else {
-                print_out("[FAIL] Could not register shortcut in Windows Startup folder.\n")
+                print_out("[FAIL] Could not enable Windows logon autostart.\n")
             }
             return if ok { 0 } else { 1 }
         }
         if args.remove_autostart {
             let ok = idle_engine.autostart.disable_autostart()
             if ok {
-                print_out("[OK] I.D.L.E. removed from Windows Startup folder.\n")
+                print_out("[OK] I.D.L.E. autostart removed.\n")
             } else {
-                print_out("[FAIL] Could not remove shortcut from Windows Startup folder.\n")
+                print_out("[FAIL] Could not remove Windows logon autostart.\n")
             }
             return if ok { 0 } else { 1 }
         }
@@ -370,6 +370,7 @@ pub fn main() -> u8 {
 
         let hud = idle_engine.tui.TerminalHud.new(move cfg, move det, move exec, move voice, move bus)
         hud.run()
+        print_out("I.D.L.E. stopped.\n")
         0
     }
 }

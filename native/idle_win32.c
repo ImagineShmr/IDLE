@@ -9,7 +9,13 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <oleauto.h>
+#include <exdisp.h>
+#include <shldisp.h>
 #include <shellapi.h>
+#ifdef ShellExecute
+#undef ShellExecute
+#endif
 #include <shlwapi.h>
 #include <tlhelp32.h>
 #include <sapi.h>
@@ -640,7 +646,7 @@ int32_t idle_reg_app_path(const uint8_t *name, size_t name_len, uint8_t *out, si
     int32_t result = 0;
 
     for (int r = 0; r < 2 && result == 0; r++) {
-        _snwprintf(subkey, 512, L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\%s", wname);
+        _snwprintf_s(subkey, 512, _TRUNCATE, L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\%s", wname);
         HKEY hkey = NULL;
         if (RegOpenKeyExW(roots[r], subkey, 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
             wchar_t val[2048];
@@ -702,6 +708,66 @@ int32_t idle_env_set_user_path(const uint8_t *val, size_t val_len) {
     DWORD_PTR dummy = 0;
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 500, &dummy);
     return 0;
+}
+
+int32_t idle_reg_get_run_value(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) {
+    wchar_t *wname = utf8_to_wide_dup(name, name_len);
+    if (!wname) return 0;
+    HKEY hkey = NULL;
+    int32_t len = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        wchar_t val[4096];
+        DWORD bytes = sizeof(val) - sizeof(wchar_t);
+        DWORD type = 0;
+        if (RegQueryValueExW(hkey, wname, NULL, &type, (LPBYTE)val, &bytes) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            val[bytes / sizeof(wchar_t)] = L'\0';
+            len = wide_to_utf8_buf(val, out, cap);
+        }
+        RegCloseKey(hkey);
+    }
+    free(wname);
+    return len;
+}
+
+int32_t idle_reg_set_run_value(const uint8_t *name, size_t name_len, const uint8_t *val, size_t val_len) {
+    wchar_t *wname = utf8_to_wide_dup(name, name_len);
+    wchar_t *wval = utf8_to_wide_dup(val, val_len);
+    if (!wname || !wval) {
+        free(wname);
+        free(wval);
+        return -1;
+    }
+    HKEY hkey = NULL;
+    LSTATUS st = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, NULL, 0, KEY_SET_VALUE, NULL, &hkey, NULL
+    );
+    if (st == ERROR_SUCCESS && hkey) {
+        DWORD bytes = (DWORD)((wcslen(wval) + 1) * sizeof(wchar_t));
+        st = RegSetValueExW(hkey, wname, 0, REG_SZ, (const BYTE *)wval, bytes);
+        RegCloseKey(hkey);
+    }
+    free(wname);
+    free(wval);
+    return (st == ERROR_SUCCESS) ? 0 : -1;
+}
+
+int32_t idle_reg_del_run_value(const uint8_t *name, size_t name_len) {
+    wchar_t *wname = utf8_to_wide_dup(name, name_len);
+    if (!wname) return -1;
+    HKEY hkey = NULL;
+    int32_t rc = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hkey) == ERROR_SUCCESS) {
+        LSTATUS st = RegDeleteValueW(hkey, wname);
+        if (st != ERROR_SUCCESS && st != ERROR_FILE_NOT_FOUND) {
+            rc = -1;
+        }
+        RegCloseKey(hkey);
+    }
+    free(wname);
+    return rc;
 }
 
 int32_t idle_find_in_path(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) {
@@ -1117,6 +1183,181 @@ void idle_maximize_title_windows(
 
 // -------- Process & URL Launching --------
 
+static DWORD find_explorer_shell_pid(void) {
+    HWND shell_hwnd = GetShellWindow();
+    DWORD pid = 0;
+    if (shell_hwnd) {
+        GetWindowThreadProcessId(shell_hwnd, &pid);
+    }
+    return pid;
+}
+
+// Spawn via explorer.exe as the parent process so the child is outside Windows Terminal's
+// ConPTY session and Job Object (closing/quitting IDLE never closes launched apps).
+static int launch_with_explorer_parent(
+    const wchar_t *wexe,
+    const wchar_t *wcmd,
+    const wchar_t *wcwd,
+    DWORD extra_flags,
+    int32_t maximize,
+    uint32_t *out_pid
+) {
+    DWORD exp_pid = find_explorer_shell_pid();
+    if (!exp_pid) return -1;
+
+    HANDLE hParent = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, exp_pid);
+    if (!hParent) return -1;
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    if (attr_size == 0) {
+        CloseHandle(hParent);
+        return -1;
+    }
+
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+    if (!attr_list || !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+        free(attr_list);
+        CloseHandle(hParent);
+        return -1;
+    }
+
+    if (!UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+            &hParent,
+            sizeof(HANDLE),
+            NULL,
+            NULL
+        )) {
+        DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+        CloseHandle(hParent);
+        return -1;
+    }
+
+    size_t cmd_chars = wcslen(wcmd) + 1;
+    wchar_t *wcmd_mut = (wchar_t *)malloc(cmd_chars * sizeof(wchar_t));
+    if (!wcmd_mut) {
+        DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+        CloseHandle(hParent);
+        return -1;
+    }
+    memcpy(wcmd_mut, wcmd, cmd_chars * sizeof(wchar_t));
+
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(siex);
+    if (maximize) {
+        siex.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+        siex.StartupInfo.wShowWindow = SW_SHOWMAXIMIZED;
+    }
+    siex.lpAttributeList = attr_list;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(
+        wexe,
+        wcmd_mut,
+        NULL,
+        NULL,
+        FALSE,
+        EXTENDED_STARTUPINFO_PRESENT | extra_flags,
+        NULL,
+        wcwd,
+        &siex.StartupInfo,
+        &pi
+    );
+
+    free(wcmd_mut);
+    DeleteProcThreadAttributeList(attr_list);
+    free(attr_list);
+    CloseHandle(hParent);
+
+    if (!ok) return -1;
+    if (out_pid) *out_pid = (uint32_t)pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+static int launch_url_via_explorer_com(const wchar_t *wurl) {
+    if (!ensure_com_thread()) return -1;
+    int rc = -1;
+
+    IShellWindows *psw = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_LOCAL_SERVER, &IID_IShellWindows, (void **)&psw);
+    if (SUCCEEDED(hr) && psw) {
+        VARIANT vEmpty, vLoc;
+        VariantInit(&vEmpty);
+        VariantInit(&vLoc);
+        vLoc.vt = VT_I4;
+        vLoc.lVal = CSIDL_DESKTOP;
+        LONG hwnd_val = 0;
+        IDispatch *pdisp = NULL;
+        hr = IShellWindows_FindWindowSW(psw, &vLoc, &vEmpty, SWC_DESKTOP, &hwnd_val, SWFO_NEEDDISPATCH, &pdisp);
+        if (SUCCEEDED(hr) && pdisp) {
+            IServiceProvider *psp = NULL;
+            hr = IDispatch_QueryInterface(pdisp, &IID_IServiceProvider, (void **)&psp);
+            if (SUCCEEDED(hr) && psp) {
+                IShellBrowser *psb = NULL;
+                hr = IServiceProvider_QueryService(psp, &SID_STopLevelBrowser, &IID_IShellBrowser, (void **)&psb);
+                if (SUCCEEDED(hr) && psb) {
+                    IShellView *psv = NULL;
+                    hr = IShellBrowser_QueryActiveShellView(psb, &psv);
+                    if (SUCCEEDED(hr) && psv) {
+                        IDispatch *pbg = NULL;
+                        hr = IShellView_GetItemObject(psv, SVGIO_BACKGROUND, &IID_IDispatch, (void **)&pbg);
+                        if (SUCCEEDED(hr) && pbg) {
+                            IShellFolderViewDual *pfvd = NULL;
+                            hr = IDispatch_QueryInterface(pbg, &IID_IShellFolderViewDual, (void **)&pfvd);
+                            if (SUCCEEDED(hr) && pfvd) {
+                                IDispatch *papp_disp = NULL;
+                                hr = IShellFolderViewDual_get_Application(pfvd, &papp_disp);
+                                if (SUCCEEDED(hr) && papp_disp) {
+                                    IShellDispatch2 *psd = NULL;
+                                    hr = IDispatch_QueryInterface(papp_disp, &IID_IShellDispatch2, (void **)&psd);
+                                    if (SUCCEEDED(hr) && psd) {
+                                        BSTR bFile = SysAllocString(wurl);
+                                        VARIANT vArgs, vDir, vOp, vShow;
+                                        VariantInit(&vArgs);
+                                        VariantInit(&vDir);
+                                        VariantInit(&vOp);
+                                        VariantInit(&vShow);
+                                        vArgs.vt = VT_BSTR; vArgs.bstrVal = SysAllocString(L"");
+                                        vDir.vt = VT_BSTR; vDir.bstrVal = SysAllocString(L"");
+                                        vOp.vt = VT_BSTR; vOp.bstrVal = SysAllocString(L"open");
+                                        vShow.vt = VT_I4; vShow.lVal = SW_SHOWNORMAL;
+                                        hr = IShellDispatch2_ShellExecute(psd, bFile, vArgs, vDir, vOp, vShow);
+                                        if (SUCCEEDED(hr)) rc = 0;
+                                        SysFreeString(bFile);
+                                        VariantClear(&vArgs);
+                                        VariantClear(&vDir);
+                                        VariantClear(&vOp);
+                                        VariantClear(&vShow);
+                                        IShellDispatch2_Release(psd);
+                                    }
+                                    IDispatch_Release(papp_disp);
+                                }
+                                IShellFolderViewDual_Release(pfvd);
+                            }
+                            IDispatch_Release(pbg);
+                        }
+                        IShellView_Release(psv);
+                    }
+                    IShellBrowser_Release(psb);
+                }
+                IServiceProvider_Release(psp);
+            }
+            IDispatch_Release(pdisp);
+        }
+        IShellWindows_Release(psw);
+    }
+    return rc;
+}
+
 int32_t idle_launch_process(
     const uint8_t *exe, size_t exe_len,
     const uint8_t *cmdline, size_t cmdline_len,
@@ -1135,48 +1376,58 @@ int32_t idle_launch_process(
         return -1;
     }
 
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    if (maximize) {
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_SHOWMAXIMIZED;
-    }
+    int32_t rc = launch_with_explorer_parent(
+        wexe,
+        wcmd,
+        wcwd,
+        CREATE_NEW_PROCESS_GROUP,
+        maximize,
+        out_pid
+    );
 
-    DWORD flags_to_try[3] = {
-        CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-        0
-    };
+    if (rc != 0) {
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        if (maximize) {
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_SHOWMAXIMIZED;
+        }
 
-    int32_t rc = -1;
-    for (int i = 0; i < 3; i++) {
-        PROCESS_INFORMATION pi;
-        memset(&pi, 0, sizeof(pi));
-        size_t cmd_chars = wcslen(wcmd) + 1;
-        wchar_t *wcmd_mut = (wchar_t *)malloc(cmd_chars * sizeof(wchar_t));
-        if (!wcmd_mut) break;
-        memcpy(wcmd_mut, wcmd, cmd_chars * sizeof(wchar_t));
+        DWORD flags_to_try[3] = {
+            CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            0
+        };
 
-        BOOL ok = CreateProcessW(
-            wexe,
-            wcmd_mut,
-            NULL,
-            NULL,
-            FALSE,
-            flags_to_try[i],
-            NULL,
-            wcwd,
-            &si,
-            &pi
-        );
-        free(wcmd_mut);
-        if (ok) {
-            if (out_pid) *out_pid = (uint32_t)pi.dwProcessId;
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            rc = 0;
-            break;
+        for (int i = 0; i < 3; i++) {
+            PROCESS_INFORMATION pi;
+            memset(&pi, 0, sizeof(pi));
+            size_t cmd_chars = wcslen(wcmd) + 1;
+            wchar_t *wcmd_mut = (wchar_t *)malloc(cmd_chars * sizeof(wchar_t));
+            if (!wcmd_mut) break;
+            memcpy(wcmd_mut, wcmd, cmd_chars * sizeof(wchar_t));
+
+            BOOL ok = CreateProcessW(
+                wexe,
+                wcmd_mut,
+                NULL,
+                NULL,
+                FALSE,
+                flags_to_try[i],
+                NULL,
+                wcwd,
+                &si,
+                &pi
+            );
+            free(wcmd_mut);
+            if (ok) {
+                if (out_pid) *out_pid = (uint32_t)pi.dwProcessId;
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                rc = 0;
+                break;
+            }
         }
     }
 
@@ -1203,38 +1454,62 @@ int32_t idle_launch_shell_cmd(
         free(wcwd);
         return -1;
     }
-    _snwprintf(wfull, full_len, L"cmd.exe /c %s", wcmd_body);
+    _snwprintf_s(wfull, full_len, _TRUNCATE, L"cmd.exe /c %s", wcmd_body);
 
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-    BOOL ok = CreateProcessW(
+    int32_t rc = launch_with_explorer_parent(
         NULL,
         wfull,
-        NULL,
-        NULL,
-        FALSE,
-        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-        NULL,
         wcwd,
-        &si,
-        &pi
+        CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+        0,
+        NULL
     );
-    if (ok) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+
+    if (rc != 0) {
+        DWORD flags_to_try[2] = {
+            CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        };
+        for (int i = 0; i < 2; i++) {
+            STARTUPINFOW si;
+            memset(&si, 0, sizeof(si));
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi;
+            memset(&pi, 0, sizeof(pi));
+            BOOL ok = CreateProcessW(
+                NULL,
+                wfull,
+                NULL,
+                NULL,
+                FALSE,
+                flags_to_try[i],
+                NULL,
+                wcwd,
+                &si,
+                &pi
+            );
+            if (ok) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                rc = 0;
+                break;
+            }
+        }
     }
+
     free(wfull);
     free(wcmd_body);
     free(wcwd);
-    return ok ? 0 : -1;
+    return rc;
 }
 
 int32_t idle_open_url(const uint8_t *url, size_t url_len) {
     wchar_t *wurl = utf8_to_wide_dup(url, url_len);
     if (!wurl) return -1;
+    if (launch_url_via_explorer_com(wurl) == 0) {
+        free(wurl);
+        return 0;
+    }
     HINSTANCE res = ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
     free(wurl);
     return ((intptr_t)res > 32) ? 0 : -1;
